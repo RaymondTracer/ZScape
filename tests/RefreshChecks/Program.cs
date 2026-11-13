@@ -28,6 +28,7 @@ internal static class Program
         WadHashChecks.Run();
         WadResolutionChecks.Run();
         WadPathPresentationChecks.Run();
+        PlayerListLayoutChecks.Run();
         JoinPreparationChecks.Run();
         NotificationChecks.Run();
         ServerFilterChecks.Run();

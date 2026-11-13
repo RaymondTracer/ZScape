@@ -584,6 +584,9 @@ public partial class MainWindow : Window
         PlayersListControl.SelectionMode = ListViewSelectionMode.None;
         PlayersListControl.RowHeight = 22;
         PlayersListControl.SuppressHandCursor = true;
+        // Let the long, variable-width names yield space when the vertical
+        // scrollbar takes its gutter, keeping score, ping and status visible.
+        PlayersListControl.FillLastVisibleColumn = false;
 
         PlayersListControl.AddColumn(new ListViewColumn
         {
