@@ -3,6 +3,7 @@
   <PropertyGroup>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <CETCompat>false</CETCompat>
     <!-- NU1902: SharpCompress advisory applies to versions <= 0.38.0. We use 0.44.5 which is not affected. -->
     <NoWarn>NU1902</NoWarn>
     <RootNamespace>ZScape</RootNamespace>
