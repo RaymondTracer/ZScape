@@ -359,45 +359,25 @@ public partial class WadManager
     }
     
     /// <summary>
-    /// Checks which WADs from a list are missing.
-    /// </summary>
-    public List<WadInfo> GetMissingWads(IEnumerable<string> wadNames, string? serverUrl = null)
-    {
-        var missing = new List<WadInfo>();
-        
-        foreach (var wadName in wadNames.Where(w => !string.IsNullOrWhiteSpace(w)))
-        {
-            var baseName = Path.GetFileNameWithoutExtension(wadName);
-            
-            // Skip commercial or otherwise restricted WADs.
-            if (ForbiddenWads.Contains(baseName))
-                continue;
-            
-            var path = FindWad(wadName);
-            if (path == null)
-            {
-                missing.Add(new WadInfo(wadName) { ServerUrl = serverUrl });
-            }
-        }
-        
-        return missing;
-    }
-    
-    /// <summary>
-    /// Checks which WADs from a server are missing.
+    /// Checks which WADs from a server are missing and carries their advertised
+    /// checksums into the downloader.
     /// </summary>
     public List<WadInfo> GetMissingWadsForServer(ServerInfo server)
     {
-        var wadsToCheck = new List<string>();
-        
-        // Add IWAD
-        if (!string.IsNullOrEmpty(server.IWAD))
-            wadsToCheck.Add(server.IWAD);
-        
-        // Add PWADs
-        wadsToCheck.AddRange(server.PWADs.Select(p => p.Name));
-        
-        return GetMissingWads(wadsToCheck, server.Website);
+        var missing = new List<WadInfo>();
+        var requested = server.PWADs.Select(wad => (wad.Name, wad.Hash))
+            .Prepend((server.IWAD, null));
+
+        foreach (var (name, hash) in requested)
+        {
+            if (string.IsNullOrWhiteSpace(name) || IsForbiddenWad(name))
+                continue;
+
+            if (FindWad(name) == null)
+                missing.Add(new WadInfo(name, hash) { ServerUrl = server.Website });
+        }
+
+        return missing;
     }
     
     /// <summary>

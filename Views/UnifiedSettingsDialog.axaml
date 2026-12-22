@@ -83,6 +83,15 @@
                             <Separator Margin="0,10"/>
                             
                             <TextBlock Text="Display Options" FontWeight="Bold"/>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <TextBlock Text="Time format" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="TimeFormatComboBox" Width="210" AutomationProperties.Name="Time format">
+                                    <ComboBoxItem Content="System default"/>
+                                    <ComboBoxItem Content="12-hour (1:05 PM)"/>
+                                    <ComboBoxItem Content="24-hour (13:05)"/>
+                                </ComboBox>
+                            </StackPanel>
+
                             <CheckBox x:Name="ColorizePlayerNamesCheckBox" 
                                       Content="Colourize player names"/>
 
@@ -363,7 +372,7 @@
                             
                             <TextBlock Text="Download Concurrency" FontWeight="Bold" FontSize="14" Margin="0,10,0,0"/>
                             
-                            <Grid ColumnDefinitions="160,80,*" RowDefinitions="Auto,Auto,Auto,Auto">
+                            <Grid ColumnDefinitions="160,80,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto">
                                 <TextBlock Grid.Row="0" Text="Max Downloads:" VerticalAlignment="Center"/>
                                 <controls:NumericSpinner Grid.Row="0" Grid.Column="1" x:Name="MaxConcurrentDownloadsNumeric" 
                                                Minimum="0" Maximum="100" Width="70"/>
@@ -376,12 +385,16 @@
                                 <controls:NumericSpinner Grid.Row="2" Grid.Column="1" x:Name="MaxThreadsPerFileNumeric" 
                                                Minimum="0" Maximum="1024" Width="70"/>
                                 
-                                <TextBlock Grid.Row="3" Text="Min Segment KB:" VerticalAlignment="Center"/>
-                                <controls:NumericSpinner Grid.Row="3" Grid.Column="1" x:Name="DefaultMinSegmentKbNumeric" 
+                                <TextBlock Grid.Row="3" Text="Max Threads/Server:" VerticalAlignment="Center"/>
+                                <controls:NumericSpinner Grid.Row="3" Grid.Column="1" x:Name="MaxThreadsPerDomainNumeric"
+                                               Minimum="1" Maximum="1024" Width="70"/>
+
+                                <TextBlock Grid.Row="4" Text="Min Segment KB:" VerticalAlignment="Center"/>
+                                <controls:NumericSpinner Grid.Row="4" Grid.Column="1" x:Name="DefaultMinSegmentKbNumeric"
                                                Minimum="64" Maximum="4096" Width="70"/>
                             </Grid>
                             
-                            <TextBlock Text="Max Downloads: Total simultaneous file downloads (0=unlimited).&#10;Max Domains: How many servers to download from at once.&#10;Max Threads/File: Hard limit on concurrent connections per download."
+                            <TextBlock Text="Max Downloads: Files downloading at once (0=unlimited).&#10;Max Domains: Different servers downloading from at once (0=unlimited).&#10;Max Threads/File: Connection cap for one file (0=no extra per-file cap).&#10;Max Threads/Server: Hard total connection ceiling for one server, shared by all its files (default 32, maximum 1024). Adaptive tests one extra connection the first time each downloader window uses a server, up to this ceiling. If the server rejects the test, ZScape restores the previous budget. Turn Adaptive off in Domain Threads to keep that server's entered budget fixed.&#10;Min Segment KB: Minimum amount of data assigned to each connection; small files may use fewer threads."
                                        Foreground="Gray" TextWrapping="Wrap"/>
                         </StackPanel>
                     </ScrollViewer>
@@ -427,7 +440,7 @@
                     <Grid RowDefinitions="Auto,Auto,*,40" Margin="5">
                         <TextBlock Grid.Row="0" Text="Domain Thread Settings" FontWeight="Bold" FontSize="14"/>
                         <TextBlock Grid.Row="1"
-                                   Text="Shared per-domain budget. 0 = automatic. Seg KB 0 uses the global value; Adaptive backs off after connection-limit failures. Click a cell to edit."
+                                   Text="One row per server. Thread Budget is the current total shared across its files; 0 starts at 32 (or the lower server ceiling). The Downloads tab's Max Threads/Server is the hard ceiling. Adaptive tests one extra connection on the first use in each downloader window, if below that ceiling, and restores the previous budget if rejected. Turn Adaptive off to keep the entered budget fixed, even if the server rejects it. Seg KB 0 uses the Downloads setting. Click a cell to edit."
                                    TextWrapping="Wrap"
                                    Foreground="Gray" Margin="0,5,0,10"/>
                         

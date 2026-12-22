@@ -110,6 +110,13 @@ public class LogPanelControl : UserControl
         _logPanel.Children.Add(textBlock);
     }
     
+    public void RefreshText()
+    {
+        if (_logEntries == null) return;
+        for (int i = 0; i < _logEntries.Count; i++)
+            ((TextBlock)_logPanel.Children[i]).Text = _logEntries[i].Text;
+    }
+
     public void ScrollToEnd()
     {
         _scrollViewer.ScrollToEnd();

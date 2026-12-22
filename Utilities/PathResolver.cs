@@ -95,7 +95,13 @@ public static partial class PathResolver
     /// <summary>
     /// Default subfolder name for testing versions.
     /// </summary>
-    public const string TestingVersionsFolderName = "TestingVersions";
+    public const string TestingVersionsFolderName = "Test Versions";
+
+    /// <summary>
+    /// Previous default folder name, retained when preserving data from an
+    /// existing stable install.
+    /// </summary>
+    public const string LegacyTestingVersionsFolderName = "TestingVersions";
     
     /// <summary>
     /// Default subfolder name for consolidated screenshots.
@@ -124,7 +130,7 @@ public static partial class PathResolver
             return settings.ZandronumTestingPath;
         }
         
-        // Fall back to TestingVersions subfolder next to stable exe
+        // Fall back to Test Versions subfolder next to stable exe
         var zandDir = GetZandronumDirectory(settings);
         if (!string.IsNullOrEmpty(zandDir))
         {

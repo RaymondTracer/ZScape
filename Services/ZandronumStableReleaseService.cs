@@ -10,7 +10,7 @@ namespace ZScape.Services;
 
 public sealed class ZandronumStableReleaseService
 {
-    private const string StableVersionsFolderName = "StableVersions";
+    public const string OldVersionsFolderName = "Old Versions";
     private static readonly Regex StableVersionRegex = new(@"(?<!\d)(\d+)\.(\d+)(?:\.(\d+))?(?:\.\d+)?(?!\d)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public sealed record ReleaseManifest(
@@ -218,7 +218,15 @@ public sealed class ZandronumStableReleaseService
         return false;
     }
 
-    public string? GetStableVersionsRootPath(string configuredExecutablePath)
+    public string? GetPrimaryInstallDirectory(string configuredExecutablePath) =>
+        GetPrimaryInstallPath(configuredExecutablePath);
+
+    /// <summary>
+    /// Gets the folder used for stable versions moved out of the configured
+    /// current install. It is inside ordinary install folders and beside macOS
+    /// app bundles, which cannot contain a sibling build safely.
+    /// </summary>
+    public string? GetOldVersionsRootPath(string configuredExecutablePath)
     {
         var installPath = GetPrimaryInstallPath(configuredExecutablePath);
         if (string.IsNullOrEmpty(installPath))
@@ -228,45 +236,59 @@ public sealed class ZandronumStableReleaseService
 
         if (installPath.EndsWith(".app", StringComparison.OrdinalIgnoreCase))
         {
-            var bundleParent = Path.GetDirectoryName(installPath);
+            var bundleParent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(installPath));
             return string.IsNullOrEmpty(bundleParent)
                 ? null
-                : Path.Combine(bundleParent, StableVersionsFolderName);
+                : Path.Combine(bundleParent, OldVersionsFolderName);
         }
 
-        return Path.Combine(installPath, StableVersionsFolderName);
+        return Path.Combine(installPath, OldVersionsFolderName);
     }
 
-    public string? GetArchivedVersionInstallPath(string configuredExecutablePath, string version)
+    public string? GetOldVersionInstallPath(string configuredExecutablePath, string version)
     {
         if (!TryCreateReleaseManifestForVersion(version, out var release, out _))
         {
             return null;
         }
 
-        var stableVersionsRoot = GetStableVersionsRootPath(configuredExecutablePath);
-        return string.IsNullOrEmpty(stableVersionsRoot)
+        var oldVersionsRoot = GetOldVersionsRootPath(configuredExecutablePath);
+        return string.IsNullOrEmpty(oldVersionsRoot)
             ? null
-            : Path.Combine(stableVersionsRoot, GetSuggestedInstallFolderName(release));
+            : Path.Combine(oldVersionsRoot, GetSuggestedInstallFolderName(release));
     }
 
-    public string? GetInstalledArchivedExecutablePath(string configuredExecutablePath, string version)
+    /// <summary>
+    /// Chooses a unique archive directory for a configured install whose
+    /// version could not be identified before replacing it with a newer stable.
+    /// </summary>
+    public string? GetUnidentifiedOldVersionInstallPath(
+        string configuredExecutablePath,
+        string installId)
+    {
+        var oldVersionsRoot = GetOldVersionsRootPath(configuredExecutablePath);
+        return string.IsNullOrWhiteSpace(oldVersionsRoot)
+            ? null
+            : Path.Combine(oldVersionsRoot, $"Zandronum Previous {installId}");
+    }
+
+    public string? GetInstalledOldVersionExecutablePath(string configuredExecutablePath, string version)
     {
         if (!TryCreateReleaseManifestForVersion(version, out var release, out _))
         {
             return null;
         }
 
-        var installPath = GetArchivedVersionInstallPath(configuredExecutablePath, version);
-        return string.IsNullOrEmpty(installPath)
-            ? null
-            : TryFindExecutablePath(installPath, release.ExecutableName);
+        var oldVersionsRoot = GetOldVersionsRootPath(configuredExecutablePath);
+        if (string.IsNullOrWhiteSpace(oldVersionsRoot))
+            return null;
+
+        return TryFindExecutablePath(
+            Path.Combine(oldVersionsRoot, GetSuggestedInstallFolderName(release)),
+            release.ExecutableName);
     }
 
-    public string GetSuggestedInstallFolderName(ReleaseManifest release) =>
-        release.ArchiveFileName.EndsWith(".dmg", StringComparison.OrdinalIgnoreCase)
-            ? $"Zandronum {release.Version}.app"
-            : $"Zandronum {release.Version}";
+    public string GetSuggestedInstallFolderName(ReleaseManifest release) => release.Version;
 
     public string[] GetArchivePickerPatterns(ReleaseManifest release) =>
         release.ArchiveFileName.EndsWith(".dmg", StringComparison.OrdinalIgnoreCase)

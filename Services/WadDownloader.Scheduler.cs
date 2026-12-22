@@ -151,6 +151,7 @@ public partial class WadDownloader
         DownloadSource Source,
         string Domain,
         int ThreadCount,
+        int DomainBudget,
         bool DomainAlreadyActive,
         bool SupportsRange = false);
 
@@ -215,6 +216,7 @@ public partial class WadDownloader
                         taskOrder,
                         domainUsage,
                         activeUrls,
+                        maxActiveFiles - active.Count,
                         maxActiveDomains,
                         settings.MaxThreadsPerFile);
                     if (assignment == null)
@@ -265,10 +267,13 @@ public partial class WadDownloader
                         + assignment.ThreadCount;
                     activeUrls.Add(source.Url);
 
+                    var probeBaseline = GetDomainProbeBaseline(assignment.Domain);
                     var operation = ExecuteDownloadAsync(
                         task,
                         downloadPath,
                         assignment.SupportsRange,
+                        assignment.DomainBudget,
+                        probeBaseline,
                         ct);
                     active[task] = new ActiveDownload(
                         source,
@@ -445,7 +450,7 @@ public partial class WadDownloader
                             $"Source exhausted for {task.Wad.FileName}: "
                             + $"{download.Source.Url}; cycling to another source");
                     }
-                    else if (!discoveryState.IsComplete)
+                    else if (!discoveryState.IsComplete || webFallbackTask is { IsCompleted: false })
                     {
                         task.Status = WadDownloadStatus.Searching;
                         task.StatusMessage =
@@ -525,10 +530,56 @@ public partial class WadDownloader
         IReadOnlyDictionary<WadDownloadTask, int> taskOrder,
         IReadOnlyDictionary<string, int> domainUsage,
         IReadOnlySet<string> activeUrls,
+        int availableFileSlots,
         int maxActiveDomains,
-        int maxThreadsPerFile)
+        int maxThreadsPerFile,
+        bool adaptiveProbeAttempted = false)
     {
         var activeDomainCount = domainUsage.Count(pair => pair.Value > 0);
+        var eligibleTasksPerDomain = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var task in remaining)
+        {
+            if (activeTasks.Contains(task))
+            {
+                continue;
+            }
+
+            IEnumerable<DownloadSource> candidates = retrySources.TryGetValue(task, out var retrySource)
+                ? [retrySource]
+                : BuildSourcePool(task, discoveryState);
+            var taskDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var source in candidates)
+            {
+                if (task.ExhaustedUrls.Contains(source.Url)
+                    || activeUrls.Contains(source.Url)
+                    || !TryGetSupportedDownloadUri(source.Url, out var uri))
+                {
+                    continue;
+                }
+
+                var domain = uri.Host;
+                if (domainUsage.GetValueOrDefault(domain) <= 0
+                    && maxActiveDomains > 0
+                    && activeDomainCount >= maxActiveDomains)
+                {
+                    continue;
+                }
+
+                var (domainBudget, _, _, _) = _domainConfig.GetEffectiveDomainBudgetSettings(domain);
+                if (domainBudget - domainUsage.GetValueOrDefault(domain) > 0)
+                {
+                    taskDomains.Add(domain);
+                }
+            }
+
+            foreach (var domain in taskDomains)
+            {
+                eligibleTasksPerDomain[domain] = eligibleTasksPerDomain.GetValueOrDefault(domain) + 1;
+            }
+        }
+
         SourceAssignment? best = null;
         (int ReusesDomain, int UsedThreads, int SourcePriority, int TaskOrder) bestScore =
             (int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue);
@@ -574,11 +625,23 @@ public partial class WadDownloader
                     continue;
                 }
 
+                // Split a shared domain budget across files that can start now,
+                // so one large WAD does not reserve every connection while the
+                // rest of the same server's files stay queued.
+                var eligibleFileCount = Math.Max(1, eligibleTasksPerDomain.GetValueOrDefault(domain));
+                var filesToSchedule = Math.Max(1, Math.Min(eligibleFileCount, availableFileSlots));
+                var fairShareThreads = remainingThreads / filesToSchedule;
+                if (remainingThreads % filesToSchedule != 0)
+                {
+                    fairShareThreads++;
+                }
+                fairShareThreads = Math.Max(1, fairShareThreads);
                 var desiredThreads = GetOptimalThreadDemand(
                     source.Size,
                     domainBudget,
                     minSegmentSizeKb,
                     maxThreadsPerFile);
+                desiredThreads = Math.Min(desiredThreads, fairShareThreads);
                 var allocatedThreads = Math.Min(desiredThreads, remainingThreads);
                 if (allocatedThreads <= 0)
                 {
@@ -604,8 +667,27 @@ public partial class WadDownloader
                     source,
                     domain,
                     allocatedThreads,
+                    domainBudget,
                     domainAlreadyActive);
             }
+        }
+
+        if (best != null
+            && !adaptiveProbeAttempted
+            && TryStartDomainBudgetProbe(best.Domain))
+        {
+            return SelectNextSource(
+                remaining,
+                activeTasks,
+                retrySources,
+                discoveryState,
+                taskOrder,
+                domainUsage,
+                activeUrls,
+                availableFileSlots,
+                maxActiveDomains,
+                maxThreadsPerFile,
+                adaptiveProbeAttempted: true);
         }
 
         return best;

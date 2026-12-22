@@ -34,6 +34,7 @@ class Program
 
         try
         {
+            Utilities.SystemClock.Initialize();
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)

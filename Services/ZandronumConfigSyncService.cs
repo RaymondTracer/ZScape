@@ -54,6 +54,89 @@ public sealed class ZandronumConfigSyncService
     }
 
     /// <summary>
+    /// Seeds a newly installed Zandronum version with INI files from a known
+    /// installation. Stable and testing builds keep their configuration next
+    /// to the executable, so copying these files preserves the user's display
+    /// and gameplay settings on first launch.
+    /// </summary>
+    public int CopyIniFilesFromExecutable(
+        string? sourceExecutablePath,
+        string? targetExecutablePath,
+        bool overwriteExisting)
+    {
+        if (string.IsNullOrWhiteSpace(sourceExecutablePath) || !File.Exists(sourceExecutablePath))
+        {
+            _logger.Verbose("No source Zandronum executable is available for configuration copy.");
+            return 0;
+        }
+
+        var sourceDirectory = Path.GetDirectoryName(sourceExecutablePath);
+        var targetDirectory = string.IsNullOrWhiteSpace(targetExecutablePath)
+            ? null
+            : Path.GetDirectoryName(targetExecutablePath);
+        if (string.IsNullOrWhiteSpace(sourceDirectory)
+            || string.IsNullOrWhiteSpace(targetDirectory)
+            || !Directory.Exists(sourceDirectory)
+            || PathsEqual(sourceDirectory, targetDirectory))
+        {
+            return 0;
+        }
+
+        string[] configurationFiles;
+        try
+        {
+            configurationFiles = Directory.GetFiles(sourceDirectory, "*.ini", SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Could not list Zandronum configuration files: {ex.Message}");
+            return 0;
+        }
+
+        if (configurationFiles.Length == 0)
+        {
+            _logger.Verbose($"No INI files found beside '{sourceExecutablePath}'.");
+            return 0;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Could not prepare the Zandronum configuration destination: {ex.Message}");
+            return 0;
+        }
+
+        var copiedCount = 0;
+        foreach (var configurationFile in configurationFiles)
+        {
+            var targetPath = Path.Combine(targetDirectory, Path.GetFileName(configurationFile));
+            if (!overwriteExisting && File.Exists(targetPath))
+                continue;
+
+            try
+            {
+                File.Copy(configurationFile, targetPath, overwriteExisting);
+                copiedCount++;
+                _logger.Verbose($"Copied Zandronum configuration: {Path.GetFileName(configurationFile)}");
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning($"Could not copy Zandronum configuration '{Path.GetFileName(configurationFile)}': {ex.Message}");
+            }
+        }
+
+        if (copiedCount > 0)
+        {
+            _logger.Info($"Copied {copiedCount} configuration file(s) to the new Zandronum install.");
+        }
+
+        return copiedCount;
+    }
+
+    /// <summary>
     /// Returns the stable, archived stable, testing, and explicitly saved
     /// launch executables that ZScape can safely regard as known versions.
     /// It never searches arbitrary folders on the computer.
@@ -82,14 +165,17 @@ public sealed class ZandronumConfigSyncService
 
         AddCandidate(settings.LastLaunchGameConfig?.ExePath, "Last launch configuration");
 
-        var stableVersionsRoot = string.IsNullOrWhiteSpace(settings.ZandronumPath)
+        var stableVersionRoot = string.IsNullOrWhiteSpace(settings.ZandronumPath)
             ? null
-            : ZandronumStableReleaseService.Instance.GetStableVersionsRootPath(settings.ZandronumPath);
-        foreach (var version in PathResolver.GetManagedZandronumVersions(stableVersionsRoot))
+            : ZandronumStableReleaseService.Instance.GetOldVersionsRootPath(settings.ZandronumPath);
+        if (!string.IsNullOrWhiteSpace(stableVersionRoot))
         {
-            AddCandidate(
-                version.ExecutablePath,
-                $"Stable · {version.Name}");
+            foreach (var version in PathResolver.GetManagedZandronumVersions(stableVersionRoot))
+            {
+                AddCandidate(
+                    version.ExecutablePath,
+                    $"Old stable · {version.Name}");
+            }
         }
 
         var testingRoot = PathResolver.GetTestingVersionsPath(settings);
@@ -718,7 +804,7 @@ public sealed record ZandronumConfigurationVersion(
 {
     public string StatusDisplay => ConfigurationExists ? "Ready" : "INI missing";
 
-    public string LastModifiedDisplay => LastWriteTimeUtc?.ToLocalTime().ToString("g") ?? "-";
+
 
     public string ConfigurationSizeDisplay => ConfigurationExists
         ? $"{Math.Max(0, ConfigurationSize) / 1024d:F1} KB"

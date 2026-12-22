@@ -243,6 +243,7 @@ public partial class UnifiedSettingsDialog : Window
         // General
         ZandronumPathTextBox.Text = Settings.ZandronumPath;
         ZandronumTestingPathTextBox.Text = Settings.ZandronumTestingPath;
+        TimeFormatComboBox.SelectedIndex = (int)Settings.TimeFormat;
         HashConcurrencyNumeric.Value = Settings.HashVerificationConcurrency;
         VerifyWadHashesCheckBox.IsChecked = Settings.EnableWadHashVerification;
         WadHashCacheCheckBox.IsChecked = Settings.EnableWadHashCache;
@@ -311,6 +312,7 @@ public partial class UnifiedSettingsDialog : Window
         MaxConcurrentDownloadsNumeric.Value = Settings.MaxConcurrentDownloads;
         MaxConcurrentDomainsNumeric.Value = Settings.MaxConcurrentDomains;
         MaxThreadsPerFileNumeric.Value = Settings.MaxThreadsPerFile;
+        MaxThreadsPerDomainNumeric.Value = Settings.MaxThreadsPerDomain;
         DefaultMinSegmentKbNumeric.Value = Settings.DefaultMinSegmentSizeKb;
         OptionalPwadModeComboBox.SelectedIndex = AppConstants.OptionalPwadDownloadModeLabels.GetIndex(Settings.OptionalPwadDownloadMode);
         _skippedOptionalPwads = new ObservableCollection<string>(Settings.SkippedOptionalPwads
@@ -413,7 +415,9 @@ public partial class UnifiedSettingsDialog : Window
             var display = new DomainThreadDisplay();
             display.InitializeFromSettings(
                 config.Key,
-                config.Value.MaxThreads,
+                config.Value.MaxThreads > 0
+                    ? Math.Min(config.Value.MaxThreads, Settings.MaxThreadsPerDomain)
+                    : 0,
                 config.Value.MinSegmentSizeKb,
                 config.Value.AdaptiveLearning,
                 _domainConfigs.Count
@@ -626,6 +630,7 @@ public partial class UnifiedSettingsDialog : Window
         // General
         Settings.ZandronumPath = ZandronumPathTextBox.Text ?? "";
         Settings.ZandronumTestingPath = ZandronumTestingPathTextBox.Text ?? "";
+        Settings.TimeFormat = (ClockFormat)TimeFormatComboBox.SelectedIndex;
         Settings.HashVerificationConcurrency = HashConcurrencyNumeric.Value;
         Settings.EnableWadHashVerification = VerifyWadHashesCheckBox.IsChecked ?? true;
         Settings.EnableWadHashCache = WadHashCacheCheckBox.IsChecked ?? true;
@@ -685,6 +690,7 @@ public partial class UnifiedSettingsDialog : Window
         Settings.MaxConcurrentDownloads = MaxConcurrentDownloadsNumeric.Value;
         Settings.MaxConcurrentDomains = MaxConcurrentDomainsNumeric.Value;
         Settings.MaxThreadsPerFile = MaxThreadsPerFileNumeric.Value;
+        Settings.MaxThreadsPerDomain = Math.Clamp(MaxThreadsPerDomainNumeric.Value, 1, 1024);
         Settings.DefaultMinSegmentSizeKb = DefaultMinSegmentKbNumeric.Value;
 
         // Domain Threads

@@ -32,7 +32,7 @@
                               Content="/idgames Archive (Doomworld)" 
                               IsChecked="True"/>
                     <CheckBox x:Name="WebSearchCheckBox" 
-                              Content="Web Search (DuckDuckGo) - slower fallback" 
+                              Content="Search WAD archives and the web (slower)"
                               IsChecked="True"/>
                 </StackPanel>
             </StackPanel>

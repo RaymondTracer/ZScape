@@ -96,6 +96,8 @@ public partial class WadDownloader : IDisposable
     ];
 
     private const int MaxWebResultPagesPerWad = 8;
+    private const int MaxAlternateServerSitesPerWad = 3;
+    private const int MaxWadListingBytes = 8 * 1024 * 1024;
     private const int WebSearchRequestIntervalMs = 750;
     
     /// <summary>
@@ -116,6 +118,11 @@ public partial class WadDownloader : IDisposable
     
     private readonly DomainThreadConfig _domainConfig = DomainThreadConfig.Instance;
     private readonly List<string> _downloadSites;
+    private readonly IReadOnlyCollection<ServerInfo> _knownServers;
+    private readonly object _domainProbeLock = new();
+    private readonly HashSet<string> _domainProbeAttempted = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _domainProbeBaseline = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _domainProbeRejected = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
     
     // Property accessors for the shared HttpClient instances
@@ -173,10 +180,85 @@ public partial class WadDownloader : IDisposable
     /// </summary>
     public enum LogLevel { Verbose, Info, Warning, Error, Success }
     
-    public WadDownloader(List<string>? customSites = null)
+    public WadDownloader(
+        List<string>? customSites = null,
+        IReadOnlyCollection<ServerInfo>? knownServers = null)
     {
         _downloadSites = customSites ?? new List<string>(DefaultSites);
+        _knownServers = knownServers ?? [];
         // HttpClient instances are now static and shared - no need to create them here
+    }
+
+    /// <summary>
+    /// On first use of a domain in this downloader instance, adaptively raises
+    /// its remembered connection budget by one, up to the global server ceiling.
+    /// </summary>
+    private bool TryStartDomainBudgetProbe(string domain)
+    {
+        lock (_domainProbeLock)
+        {
+            if (!_domainProbeAttempted.Add(domain))
+                return false;
+        }
+
+        if (!_domainConfig.TryIncreaseThreadCountForProbe(
+                domain,
+                out var previousCount,
+                out var newCount))
+        {
+            return false;
+        }
+
+        lock (_domainProbeLock)
+            _domainProbeBaseline[domain] = previousCount;
+
+        LogInfo(
+            $"Adaptive connection check for {domain}: trying {newCount} "
+            + $"(previously {previousCount}; once per downloader instance)");
+        return true;
+    }
+
+    /// <summary>
+    /// Gets the previous known-good budget for an assignment made while an
+    /// adaptive one-connection probe is active.
+    /// </summary>
+    private int GetDomainProbeBaseline(string domain)
+    {
+        lock (_domainProbeLock)
+        {
+            if (_domainProbeRejected.Contains(domain)
+                || !_domainProbeBaseline.TryGetValue(domain, out var baseline))
+            {
+                return 0;
+            }
+
+            var (currentBudget, _, _, _) =
+                _domainConfig.GetEffectiveDomainBudgetSettings(domain);
+            return currentBudget > baseline ? baseline : 0;
+        }
+    }
+
+    /// <summary>
+    /// Rolls back a failed one-connection probe. Other requests already using
+    /// the same probe budget are treated as part of that same test.
+    /// </summary>
+    private bool TryRejectDomainBudgetProbe(string domain, int baseline)
+    {
+        if (baseline <= 0)
+            return false;
+
+        lock (_domainProbeLock)
+        {
+            if (!_domainProbeRejected.Add(domain))
+                return true;
+
+            _domainConfig.RestoreThreadCountAfterProbe(domain, baseline);
+        }
+
+        LogWarning(
+            $"Adaptive connection check for {domain} was rejected; "
+            + $"restored the last known budget of {baseline}");
+        return true;
     }
     
     /// <summary>
@@ -675,7 +757,8 @@ public partial class WadDownloader : IDisposable
         string pageUrl,
         IEnumerable<WadDownloadTask> tasks,
         SourceDiscoveryState discoveryState,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool waitForDownload = false)
     {
         var neededWads = BuildPageSourceLookup(tasks, discoveryState);
         if (neededWads.Count == 0)
@@ -683,6 +766,7 @@ public partial class WadDownloader : IDisposable
             return;
         }
 
+        pageUrl = NormalizeKnownDownloadUrl(pageUrl);
         List<(string FileName, string Url)> allLinks;
         if (TryGetDirectDownloadFileName(pageUrl, out var directFileName))
         {
@@ -693,26 +777,61 @@ public partial class WadDownloader : IDisposable
             allLinks = await ParseAllWadLinksFromPage(pageUrl, ct);
         }
 
-        foreach (var (fileName, url) in allLinks)
+        var linksByName = allLinks.ToLookup(link => link.FileName, StringComparer.OrdinalIgnoreCase);
+        foreach (var (requestedName, task) in neededWads)
         {
-            if (!neededWads.TryGetValue(fileName, out var match)) continue;
-            if (!NeedsSourceDiscovery(match, discoveryState)) continue;
+            foreach (var (fileName, url) in GetLinkedDownloadNames(requestedName, task.Wad.ExpectedHash)
+                         .SelectMany(name => linksByName[name]))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!NeedsSourceDiscovery(task, discoveryState)) break;
+                if (!TryGetSupportedDownloadUri(url, out var sourceUri)) continue;
+                lock (discoveryState.SyncRoot)
+                {
+                    if (task.ExhaustedUrls.Contains(url)) continue;
+                }
 
-            var size = await GetFileSizeAsync(url, ct);
-            if (size < 0) continue;
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(TimeSpan.FromSeconds(AppConstants.Timeouts.PageCrawlTimeoutSeconds));
+                var size = await GetFileSizeAsync(url, probeCts.Token);
+                if (size < 0) continue;
 
-            var foundAs = fileName.Equals(match.Wad.FileName, StringComparison.OrdinalIgnoreCase)
-                ? string.Empty
-                : $" (as {fileName})";
-            RecordDiscoveredSource(
-                match,
-                url,
-                size,
-                new Uri(url).Host,
-                $"Found {match.Wad.FileName}{foundAs} at {url} ({FormatSizeOrUnknown(size)})",
-                $"Added alternate source for {match.Wad.FileName}: {url}",
-                fileName,
-                discoveryState);
+                var foundAs = fileName.Equals(requestedName, StringComparison.OrdinalIgnoreCase)
+                    ? string.Empty
+                    : $" (in {fileName})";
+                RecordDiscoveredSource(
+                    task,
+                    url,
+                    size,
+                    sourceUri.Host,
+                    $"Found {task.Wad.FileName}{foundAs} at {url} ({FormatSizeOrUnknown(size)})",
+                    $"Added alternate source for {task.Wad.FileName}: {url}",
+                    fileName,
+                    discoveryState);
+
+                if (!waitForDownload) break;
+                await WaitForSourceAttemptCompletionAsync([task], discoveryState, ct);
+            }
+        }
+    }
+
+    private static IEnumerable<string> GetLinkedDownloadNames(string requestedName, string? expectedHash)
+    {
+        yield return requestedName;
+
+        // A wrapper with the same name is only a candidate when the extracted
+        // file can be verified against the requesting server's checksum.
+        if (!WadHashCacheService.IsValidMd5(expectedHash)
+            || !WadExtensions.IsWadExtension(WadExtensions.GetLowerExtension(requestedName)))
+        {
+            yield break;
+        }
+
+        var stem = Path.GetFileNameWithoutExtension(requestedName);
+        foreach (var extension in WadExtensions.ArchiveExtensions)
+        {
+            yield return requestedName + extension;
+            yield return stem + extension;
         }
     }
 
@@ -1163,7 +1282,8 @@ public partial class WadDownloader : IDisposable
         string serverUrl,
         List<WadDownloadTask> tasks,
         SourceDiscoveryState discoveryState,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool isFallback = false)
     {
         var isDynamicServerInfo =
             TryBuildPizzaDoomServerInfoApiUri(serverUrl, out _);
@@ -1178,7 +1298,9 @@ public partial class WadDownloader : IDisposable
 
         try
         {
-            LogInfo($"Checking server URL: {serverUrl}");
+            LogInfo(isFallback
+                ? $"Checking another server's WAD URL: {serverUrl}"
+                : $"Checking server URL: {serverUrl}");
 
             if (await TryQueuePizzaDoomServerInfoSourcesAsync(
                     serverUrl,
@@ -1201,7 +1323,8 @@ public partial class WadDownloader : IDisposable
                 serverUrl,
                 tasksToCheck,
                 discoveryState,
-                ct);
+                ct,
+                waitForDownload: isFallback);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1214,7 +1337,7 @@ public partial class WadDownloader : IDisposable
         finally
         {
             // Update search progress for all tasks in this server group
-            foreach (var task in tasks)
+            foreach (var task in isFallback ? [] : tasks)
             {
                 task.IncrementSitesSearched();
                 if (task.Status == WadDownloadStatus.Searching)
@@ -1608,8 +1731,49 @@ public partial class WadDownloader : IDisposable
         path.StartsWith("incoming/", StringComparison.OrdinalIgnoreCase)
         || path.StartsWith("newstuff/", StringComparison.OrdinalIgnoreCase);
     
+    private async Task SearchAlternateServerSitesAsync(
+        WadDownloadTask task,
+        SourceDiscoveryState discoveryState,
+        CancellationToken ct)
+    {
+        var expectedHash = task.Wad.ExpectedHash;
+        if (_knownServers.Count == 0 || !WadHashCacheService.IsValidMd5(expectedHash))
+            return;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (TryGetSupportedDownloadUri(task.Wad.ServerUrl, out var originalUri))
+            seen.Add(originalUri.AbsoluteUri);
+
+        var alternateUrls = _knownServers
+            .Where(server => server.IsOnline && server.IsQueried)
+            .SelectMany(server => server.PWADs
+                .Where(wad => IsRequestedFileNameMatch(wad.Name, task.Wad.FileName))
+                .Where(wad => string.IsNullOrEmpty(wad.Hash)
+                    || string.Equals(wad.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                .Select(wad => (server.Website, HasExpectedHash: !string.IsNullOrEmpty(wad.Hash))))
+            .OrderByDescending(candidate => candidate.HasExpectedHash)
+            .Select(candidate => candidate.Website);
+
+        var checkedSites = 0;
+        foreach (var website in alternateUrls)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!NeedsWebSourceDiscovery(task, discoveryState) || checkedSites >= MaxAlternateServerSitesPerWad)
+                break;
+            if (!TryGetSupportedDownloadUri(website, out var uri)
+                || uri.UserInfo.Length > 0
+                || !seen.Add(uri.AbsoluteUri))
+                continue;
+
+            checkedSites++;
+            await SearchServerUrlAsync(uri.AbsoluteUri, [task], discoveryState, ct, isFallback: true);
+            await SearchDeferredServerSourcesAsync([task], discoveryState, ct);
+            await WaitForSourceAttemptCompletionAsync([task], discoveryState, ct);
+        }
+    }
+
     /// <summary>
-    /// Searches the web as a last-resort fallback with filename-aware queries,
+    /// Searches alternate server sites and the web as a last-resort fallback,
     /// then crawls a bounded, de-duplicated set of result pages.
     /// </summary>
     private async Task SearchWebAsync(
@@ -1644,7 +1808,14 @@ public partial class WadDownloader : IDisposable
                 
                 try
                 {
+                    await SearchAlternateServerSitesAsync(task, discoveryState, ct);
+                    if (!NeedsWebSourceDiscovery(task, discoveryState))
+                    {
+                        continue;
+                    }
+
                     await SearchWadArchiveAsync(task, discoveryState, ct);
+                    await WaitForSourceAttemptCompletionAsync([task], discoveryState, ct);
                     if (!NeedsWebSourceDiscovery(task, discoveryState))
                     {
                         continue;
@@ -1720,39 +1891,7 @@ public partial class WadDownloader : IDisposable
                         try
                         {
                             LogVerbose($"Web search crawl target: {pageUrl}");
-                            var downloadUrls =
-                                await CrawlPageForWadDownloads(
-                                    pageUrl,
-                                    task.Wad.FileName,
-                                    ct);
-                            
-                            foreach (var url in downloadUrls)
-                            {
-                                if (ct.IsCancellationRequested) break;
-                                if (!NeedsWebSourceDiscovery(task, discoveryState)) break;
-                                
-                                try
-                                {
-                                    var size = await GetFileSizeAsync(url, ct);
-                                    if (size < 0) continue;
-
-                                    RecordDiscoveredSource(
-                                        task,
-                                        url,
-                                        size,
-                                        $"web search - {new Uri(url).Host}",
-                                        $"Found {task.Wad.FileName} via web search at {url} ({FormatSizeOrUnknown(size)})",
-                                        $"Added web search alternate for {task.Wad.FileName}: {url}",
-                                        Path.GetFileName(new Uri(url).LocalPath),
-                                        discoveryState);
-                                }
-                                catch (Exception ex)
-                                {
-                                    LogVerbose(
-                                        $"Web search candidate rejected ({url}): "
-                                        + ex.Message);
-                                }
-                            }
+                            await SearchPageForWadsAsync(pageUrl, [task], discoveryState, ct, waitForDownload: true);
                         }
                         catch (Exception ex)
                         {
@@ -2355,85 +2494,6 @@ public partial class WadDownloader : IDisposable
         return url;
     }
     
-    /// <summary>
-    /// Crawls a page to find WAD download links.
-    /// </summary>
-    private async Task<List<string>> CrawlPageForWadDownloads(string pageUrl, string wadFileName, CancellationToken ct)
-    {
-        var downloadUrls = new List<string>();
-        pageUrl = NormalizeKnownDownloadUrl(pageUrl);
-        
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, pageUrl);
-            request.Headers.TryAddWithoutValidation("User-Agent", AppConstants.AppInfo.WadDownloaderUserAgent);
-            request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            LogUrlAttempt("Page crawl", request.Method, pageUrl);
-            
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(AppConstants.Timeouts.PageCrawlTimeoutSeconds));
-            
-            using var response = await WebClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cts.Token);
-            if (!response.IsSuccessStatusCode)
-            {
-                LogUrlFailure("Page crawl", request.Method, pageUrl, response.StatusCode);
-                return downloadUrls;
-            }
-            
-            // Check content type - only parse HTML
-            var contentType = response.Content.Headers.ContentType?.MediaType ?? "";
-            if (!contentType.Contains("html", StringComparison.OrdinalIgnoreCase) && 
-                !contentType.Contains("text", StringComparison.OrdinalIgnoreCase))
-            {
-                // Might be a direct download link
-                if (TryGetDirectDownloadFileName(
-                        pageUrl,
-                        out var directFileName)
-                    && IsRequestedFileNameMatch(directFileName, wadFileName))
-                {
-                    downloadUrls.Add(pageUrl);
-                }
-                return downloadUrls;
-            }
-            
-            var html = await response.Content.ReadAsStringAsync(cts.Token);
-            var baseUri = response.RequestMessage?.RequestUri ?? new Uri(pageUrl);
-            baseUri = ExtractHtmlBaseUri(baseUri, html);
-            
-            // Find all links
-            var hrefPattern = HrefRegex();
-            var matches = hrefPattern.Matches(html);
-            
-            foreach (Match match in matches)
-            {
-                var href = WebUtility.HtmlDecode(match.Groups["url"].Success ? match.Groups["url"].Value : match.Groups[1].Value);
-                if (!TryBuildAbsoluteUrl(baseUri, href, out var absoluteUrl)) continue;
-
-                var matchedFileName = ExtractDownloadFileName(absoluteUrl);
-                if (string.IsNullOrWhiteSpace(matchedFileName)) continue;
-
-                if (!IsRequestedFileNameMatch(matchedFileName, wadFileName))
-                {
-                    continue;
-                }
-
-                if (!downloadUrls.Contains(absoluteUrl))
-                {
-                    downloadUrls.Add(absoluteUrl);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            LogUrlFailure("Page crawl", HttpMethod.Get, pageUrl, ex, ct);
-        }
-        
-        return downloadUrls;
-    }
-
     private static bool IsRequestedFileNameMatch(
         string candidateFileName,
         string requestedFileName)
@@ -2478,14 +2538,17 @@ public partial class WadDownloader : IDisposable
         try
         {
             LogUrlAttempt("Page parse request", HttpMethod.Get, pageUrl);
-            using var response = await HttpClient.GetAsync(pageUrl, ct);
+            using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pageCts.CancelAfter(TimeSpan.FromSeconds(AppConstants.Timeouts.PageCrawlTimeoutSeconds));
+            using var response = await HttpClient.GetAsync(pageUrl, HttpCompletionOption.ResponseHeadersRead, pageCts.Token);
             if (!response.IsSuccessStatusCode)
             {
                 LogUrlFailure("Page parse request", HttpMethod.Get, pageUrl, response.StatusCode);
                 return results;
             }
             
-            var html = await response.Content.ReadAsStringAsync(ct);
+            await response.Content.LoadIntoBufferAsync(MaxWadListingBytes, pageCts.Token);
+            var html = await response.Content.ReadAsStringAsync(pageCts.Token);
             var baseUri = response.RequestMessage?.RequestUri ?? new Uri(pageUrl);
             baseUri = ExtractHtmlBaseUri(baseUri, html);
 
@@ -2599,6 +2662,8 @@ public partial class WadDownloader : IDisposable
         WadDownloadTask task,
         string downloadPath,
         bool supportsRange,
+        int domainBudgetAtAssignment,
+        int adaptiveProbeBaseline,
         CancellationToken ct)
     {
         if (string.IsNullOrEmpty(task.SourceUrl))
@@ -2792,13 +2857,21 @@ public partial class WadDownloader : IDisposable
         }
         catch (TooManyConnectionsException)
         {
-            var (currentDomainBudget, _, _, _) =
-                _domainConfig.GetEffectiveDomainBudgetSettings(domain);
-            _domainConfig.ReduceThreadCount(domain, currentDomainBudget);
+            var probeRejected = TryRejectDomainBudgetProbe(
+                domain,
+                adaptiveProbeBaseline);
+            if (!probeRejected)
+            {
+                _domainConfig.ReduceThreadCount(domain, domainBudgetAtAssignment);
+            }
             task.Status = WadDownloadStatus.Failed;
             task.StatusMessage = "Too many connections";
-            task.ErrorMessage = "Server rejected connections - threads reduced";
-            LogWarning($"Failed {task.Wad.FileName} from {task.SourceUrl}: Too many connections, reducing threads");
+            task.ErrorMessage = probeRejected
+                ? "Server rejected the adaptive increase; previous budget restored"
+                : "Server rejected connections; thread budget reduced";
+            LogWarning(probeRejected
+                ? $"Failed {task.Wad.FileName} from {task.SourceUrl}: connection increase rejected, restoring the previous budget"
+                : $"Failed {task.Wad.FileName} from {task.SourceUrl}: too many connections, reducing threads");
             return false;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

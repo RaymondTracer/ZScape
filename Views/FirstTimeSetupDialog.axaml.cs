@@ -330,7 +330,9 @@ public partial class FirstTimeSetupDialog : Window
 
         if (string.IsNullOrWhiteSpace(TestingFolderTextBox.Text))
         {
-            TestingFolderTextBox.Text = Path.Combine(zandronumDirectory, "TestingVersions");
+            TestingFolderTextBox.Text = Path.Combine(
+                zandronumDirectory,
+                PathResolver.TestingVersionsFolderName);
         }
     }
 
@@ -480,12 +482,14 @@ public partial class FirstTimeSetupDialog : Window
             return;
         }
 
+        ZandronumConfigSyncService.Instance.CopyIniFilesFromExecutable(
+            ZandronumPathTextBox.Text,
+            installResult.ExecutablePath,
+            overwriteExisting: true);
+
         ZandronumPathTextBox.Text = installResult.ExecutablePath;
         PopulateRelatedFoldersFromZandronumPath(installResult.ExecutablePath);
 
-        await ShowMessageAsync(
-            "Zandronum Installed",
-            $"Zandronum {installResult.Version} was installed successfully.\n\nExecutable:\n{installResult.ExecutablePath}");
     }
 
     private async Task DownloadStableFromWebsiteAsync(ZandronumStableReleaseService.ReleaseManifest release)
@@ -551,12 +555,14 @@ public partial class FirstTimeSetupDialog : Window
             return;
         }
 
+        ZandronumConfigSyncService.Instance.CopyIniFilesFromExecutable(
+            ZandronumPathTextBox.Text,
+            installResult.ExecutablePath,
+            overwriteExisting: true);
+
         ZandronumPathTextBox.Text = installResult.ExecutablePath;
         PopulateRelatedFoldersFromZandronumPath(installResult.ExecutablePath);
 
-        await ShowMessageAsync(
-            "Zandronum Installed",
-            $"Zandronum {installResult.Version} was installed successfully.\n\nExecutable:\n{installResult.ExecutablePath}");
     }
 
     private async Task<bool> EnsureInstallDirectoryReadyAsync(string installDirectory, string version)

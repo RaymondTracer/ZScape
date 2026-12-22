@@ -719,7 +719,7 @@ public sealed class WadHashCacheService
         }
     }
 
-    private static bool IsValidMd5(string? hash) =>
+    internal static bool IsValidMd5(string? hash) =>
         hash is { Length: 32 } && hash.All(Uri.IsHexDigit);
 
     private static string? TryGetWindowsFileIdentity(string filePath)

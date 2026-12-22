@@ -43,7 +43,7 @@
                         <Button Grid.Column="1" Content="Browse..." Margin="5,0,0,0"
                                 Click="BrowseTestingFolder_Click"/>
                     </Grid>
-                    <TextBlock Text="If left blank, testing builds default to a TestingVersions folder beside your stable install."
+                    <TextBlock Text="If left blank, testing builds default to a Test Versions folder beside your stable install."
                                FontSize="11"
                                Foreground="Gray"
                                TextWrapping="Wrap"/>

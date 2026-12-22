@@ -64,6 +64,8 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _countdownTimer = new();
     private readonly DispatcherTimer _alertTimer = new();
     private readonly DispatcherTimer _logFlushTimer = new();
+    private readonly DispatcherTimer _waybarTimer = new() { Interval = TimeSpan.FromSeconds(15) };
+    private bool _readingWaybar;
     private readonly DispatcherTimer _serverListUpdateTimer = new();
     private DateTime? _nextAutoRefreshTime;
     private DateTime? _nextFavoritesRefreshTime;
@@ -177,6 +179,7 @@ public partial class MainWindow : Window
             AutoDetectPaths();
 
             LoadSettings();
+            await Task.Run(() => LoadWadSettings(_settings.Settings));
             ApplyUIMode();
             _controller.StartPolling();
             _isInitializing = false;
@@ -987,6 +990,15 @@ public partial class MainWindow : Window
         _logFlushTimer.Interval = TimeSpan.FromMilliseconds(150);
         _logFlushTimer.Tick += (_, _) => ProcessPendingLogEntries();
         _logFlushTimer.Start();
+        if (SystemClock.WatchWaybar)
+        {
+            _waybarTimer.Tick += RefreshWaybarClock;
+            Opened += (_, _) =>
+            {
+                _waybarTimer.Start();
+                RefreshWaybarClock(null, EventArgs.Empty);
+            };
+        }
 
         // Server list update timer - batches updates to avoid blocking UI
         _serverListUpdateTimer.Interval = TimeSpan.FromMilliseconds(300);
@@ -1208,7 +1220,7 @@ public partial class MainWindow : Window
     /// window position/size, sorting, filters, search text, and splitter positions
     /// since those reflect the user's current session state, not Preferences changes.
     /// </summary>
-    private void LoadSettings(bool restoreWindowLayout = true, bool loadWadSettings = true)
+    private void LoadSettings(bool restoreWindowLayout = true)
     {
         var settings = _settings.Settings;
 
@@ -1297,8 +1309,6 @@ public partial class MainWindow : Window
 
         UpdateAlertTimerSettings();
 
-        if (loadWadSettings)
-            LoadWadSettings(settings);
     }
 
     private void LoadWadSettings(AppSettings settings, CancellationToken cancellationToken = default)
@@ -2671,7 +2681,7 @@ public partial class MainWindow : Window
         await downloadDialog.ShowDialog(this);
 
         // Refresh WAD cache and update display after downloads complete
-        _wadManager.RefreshCache();
+        await Task.Run(() => _wadManager.RefreshCache());
         RefreshSelectedServerDetails();
 
         _logger.Info($"Fetch WADs completed");
@@ -2897,9 +2907,45 @@ public partial class MainWindow : Window
 
     private async Task ShowSettingsDialogAsync(UnifiedSettingsDialog dialog)
     {
+        var previousFormat = _settings.Settings.TimeFormat;
         using (_rowHeightPresentation.Bind(dialog, UpdateRowHeights))
             await dialog.ShowDialog(this);
+
+        var format = _settings.Settings.TimeFormat;
+        if (previousFormat == format) return;
+
+        RefreshClockDisplays(previousFormat, SystemClock.Preference);
+        if (format == ClockFormat.SystemDefault && _waybarTimer.IsEnabled)
+            RefreshWaybarClock(null, EventArgs.Empty);
     }
+
+    private async void RefreshWaybarClock(object? sender, EventArgs args)
+    {
+        if (_readingWaybar || _settings.Settings.TimeFormat != ClockFormat.SystemDefault) return;
+        _readingWaybar = true;
+        try
+        {
+            var detected = await Task.Run(SystemClock.RunningWaybarClock);
+            if (!_waybarTimer.IsEnabled || _settings.Settings.TimeFormat != ClockFormat.SystemDefault) return;
+            var previous = SystemClock.Preference;
+            if (SystemClock.ApplyWaybarClock(detected))
+                RefreshClockDisplays(ClockFormat.SystemDefault, previous);
+        }
+        finally { _readingWaybar = false; }
+    }
+
+    private void RefreshClockDisplays(ClockFormat previousFormat, ClockFormat previousSystem)
+    {
+        var format = _settings.Settings.TimeFormat;
+        if (_lastRefreshTime is DateTime last && StatusLabel.Text == RefreshSummary(last, previousFormat, previousSystem))
+            StatusLabel.Text = RefreshSummary(last, format);
+        foreach (var entry in LogEntries)
+            entry.UpdateTimeFormat(format);
+        _logControl?.RefreshText();
+    }
+
+    private static string RefreshSummary(DateTime time, ClockFormat format, ClockFormat? system = null) =>
+        $"Finished - {FormatUtils.FormatTime(time, format, true, system ?? SystemClock.Preference)}";
 
     private void UpdateFavoritesColumnVisibility(bool visible)
     {
@@ -2973,7 +3019,7 @@ public partial class MainWindow : Window
         if (dialog.SettingsChanged)
         {
             LoadSettings(restoreWindowLayout: false);
-            _wadManager.RefreshCache();
+            await Task.Run(() => LoadWadSettings(_settings.Settings));
             UpdateServerList();
         }
     }
@@ -3179,7 +3225,8 @@ public partial class MainWindow : Window
         // Use the shared missing-WAD policy so this action can fetch free
         // IWADs (including the Freedoom family), while commercial IWADs
         // remain intentionally excluded from automatic download.
-        var wadInfos = _wadManager.GetMissingWadsForServer(_selectedServer);
+        var server = _selectedServer;
+        var wadInfos = await Task.Run(() => _wadManager.GetMissingWadsForServer(server));
 
         if (wadInfos.Count == 0)
         {
@@ -3187,16 +3234,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        var downloader = new WadDownloader(_settings.Settings.DownloadSites.Count > 0
-            ? _settings.Settings.DownloadSites
-            : null);
+        var downloader = new WadDownloader(
+            _settings.Settings.DownloadSites.Count > 0 ? _settings.Settings.DownloadSites : null,
+            _browserService.Servers);
 
         var dialog = new WadDownloadDialog(wadInfos, _wadManager.DownloadPath, downloader);
 
         await dialog.ShowDialog(this);
 
         // Refresh WAD cache and update display after downloads complete
-        _wadManager.RefreshCache();
+        await Task.Run(() => _wadManager.RefreshCache());
         RefreshSelectedServerDetails();
     }
 
@@ -3683,6 +3730,34 @@ public partial class MainWindow : Window
         }
     }
 
+    // Early returns from prompts must also end the pending status. Leave a
+    // more specific error or a newer refresh message alone on those paths.
+    internal sealed class JoinStatus : IDisposable
+    {
+        private readonly TextBlock _label;
+        private string? _pending;
+
+        public JoinStatus(TextBlock label)
+        {
+            _label = label;
+            Stage("Checking game installation...");
+        }
+
+        public void Stage(string message) => _label.Text = _pending = message;
+
+        public void Finish(string message)
+        {
+            _pending = null;
+            _label.Text = message;
+        }
+
+        public void Dispose()
+        {
+            if (_pending != null && _label.Text == _pending)
+                Finish("Join cancelled.");
+        }
+    }
+
     private async Task LaunchServerAsync(ServerInfo server)
     {
         if (_isJoiningServer)
@@ -3692,11 +3767,11 @@ public partial class MainWindow : Window
         var joinToken = joinCancellation.Token;
         void CancelJoin(object? sender, WindowClosingEventArgs args) => joinCancellation.Cancel();
         Closing += CancelJoin;
+        using var status = new JoinStatus(StatusLabel);
         try
         {
             var launcher = GameLauncher.Instance;
             var resolvedWads = new Dictionary<string, WadResolutionResult>(StringComparer.OrdinalIgnoreCase);
-            StatusLabel.Text = "Checking game installation...";
 
             // Check if executable is configured
             if (!await Task.Run(() => launcher.IsExecutableConfigured(server), joinToken))
@@ -3747,12 +3822,13 @@ public partial class MainWindow : Window
                     await ShowSettingsDialogAsync(settingsDialog);
                     if (settingsDialog.SettingsChanged)
                     {
-                        LoadSettings(restoreWindowLayout: false, loadWadSettings: false);
+                        LoadSettings(restoreWindowLayout: false);
                         await Task.Run(() => LoadWadSettings(_settings.Settings, joinToken), joinToken);
                         UpdateRowHeights();
                         UpdateServerList();
                     }
                 }
+                status.Finish("Join stopped. Check the game path in Settings.");
                 return;
             }
 
@@ -3767,19 +3843,21 @@ public partial class MainWindow : Window
                             ? detectedVersion : null, joinToken);
 
                     var stableVersionMessage = string.IsNullOrEmpty(installedStableVersion)
-                        ? $"Stable version '{requiredStableVersion}' is not installed.\n\nWould you like to download it now into the separate StableVersions folder?"
+                        ? $"ZScape could not identify your configured stable version.\n\nWould you like to install '{requiredStableVersion}' as the current stable version in the Zandronum folder and move the current files into {ZandronumStableReleaseService.OldVersionsFolderName}?"
                         : _stableReleaseService.CompareStableVersions(requiredStableVersion, installedStableVersion) > 0
-                            ? $"This server requires stable version '{requiredStableVersion}', but your configured stable install is '{installedStableVersion}'.\n\nWould you like to download '{requiredStableVersion}' now into the separate StableVersions folder?"
-                            : $"This server requires older stable version '{requiredStableVersion}', but your configured stable install is '{installedStableVersion}'.\n\nWould you like to download '{requiredStableVersion}' now into the separate StableVersions folder?";
+                            ? $"This server requires newer stable version '{requiredStableVersion}', but your configured stable install is '{installedStableVersion}'.\n\nDownload it as the current stable version and move '{installedStableVersion}' into {ZandronumStableReleaseService.OldVersionsFolderName}?"
+                            : $"This server requires older stable version '{requiredStableVersion}', but your configured stable install is '{installedStableVersion}'.\n\nDownload it into {ZandronumStableReleaseService.OldVersionsFolderName} and keep '{installedStableVersion}' as the current version?";
 
+                    status.Stage("Waiting for stable version approval...");
                     var confirmDownload = await ShowConfirmDialogAsync(
                         "Stable Version Not Found",
                         stableVersionMessage);
 
                     if (confirmDownload)
                     {
-                        if (!await DownloadStableVersionAsync(requiredStableVersion))
+                        if (!await DownloadStableVersionAsync(requiredStableVersion, joinToken))
                         {
+                            status.Finish("Stable version installation incomplete.");
                             return;
                         }
                     }
@@ -3799,6 +3877,7 @@ public partial class MainWindow : Window
                 if (hasArchive)
                 {
                     var coreVersion = GameLauncher.ExtractCoreVersion(server.GameVersion);
+                    status.Stage("Waiting for test version approval...");
                     var confirmDownload = await ShowConfirmDialogAsync(
                         "Testing Version Not Found",
                         $"Testing version '{coreVersion}' is not installed.\n\nWould you like to download it now?");
@@ -3807,6 +3886,7 @@ public partial class MainWindow : Window
                     {
                         if (!await DownloadTestingVersionAsync(server))
                         {
+                            status.Finish("Test version installation incomplete.");
                             return;
                         }
                     }
@@ -3818,11 +3898,13 @@ public partial class MainWindow : Window
                 else
                 {
                     _logger.Warning($"Testing version '{GameLauncher.ExtractCoreVersion(server.GameVersion)}' not installed and no download URL available");
+                    status.Finish("Required test version unavailable.");
                     return;
                 }
             }
 
 
+            status.Stage("Checking WADs...");
             var pendingWads = new Dictionary<string, WadInfo>(StringComparer.OrdinalIgnoreCase);
             var optionalCandidateWads = new Dictionary<string, WadInfo>(StringComparer.OrdinalIgnoreCase);
             var downloadBehavior = _settings.Settings.DownloadDialogBehavior;
@@ -3902,6 +3984,7 @@ public partial class MainWindow : Window
             _logger.Warning(
                 $"Server join requires a locally supplied commercial IWAD: "
                 + missingIwadList);
+            status.Finish("Required IWAD missing.");
             return;
         }
 
@@ -4067,14 +4150,16 @@ public partial class MainWindow : Window
             if (shouldDownload)
             {
                 var wadsToDownload = pendingWads.Values.OrderBy(wad => wad.FileName).ToList();
-                var downloader = new WadDownloader(_settings.Settings.DownloadSites.Count > 0
-                    ? _settings.Settings.DownloadSites
-                    : null);
+                var downloader = new WadDownloader(
+                    _settings.Settings.DownloadSites.Count > 0 ? _settings.Settings.DownloadSites : null,
+                    _browserService.Servers);
 
                 var downloadDialog = new WadDownloadDialog(wadsToDownload, _wadManager.DownloadPath, downloader, isServerJoinContext: true);
 
+                status.Stage("Downloading WADs...");
                 await downloadDialog.ShowDialog(this);
 
+                status.Stage("Checking downloaded WADs...");
                 var stillMissing = await RunJoinPreparationWithDialogAsync(
                     "Checking downloaded WADs...", (_, token) =>
                     {
@@ -4084,6 +4169,7 @@ public partial class MainWindow : Window
                 if (stillMissing.Count > 0)
                 {
                     _logger.Warning($"Still missing WADs: {string.Join(", ", stillMissing.Take(5).Select(w => w.Name))}");
+                    status.Finish("Required WADs still missing.");
                     return;
                 }
             }
@@ -4116,32 +4202,40 @@ public partial class MainWindow : Window
 
             if (server.IsPassworded)
             {
+                status.Stage("Waiting for connect password...");
                 connectPassword = await PromptForPasswordAsync("Connect Password", "This server requires a password to connect:");
                 if (connectPassword == null) return;
             }
 
             if (server.RequiresJoinPassword)
             {
+                status.Stage("Waiting for join password...");
                 joinPassword = await PromptForPasswordAsync("Join Password", "This server requires a password to join the game:");
                 if (joinPassword == null) return;
             }
 
             // Launch the game
+            status.Stage("Launching Zandronum...");
             if (await RunJoinPreparationWithDialogAsync(
                     "Preparing connection...", (_, token) => Task.FromResult(
                         launcher.LaunchGame(server, connectPassword, joinPassword, optionalWadsExcludedFromLaunch, token, resolvedWads)),
                     joinToken))
             {
+                status.Finish("Zandronum launched.");
                 _logger.Success($"Launched connection to {server.Name}");
+            }
+            else
+            {
+                status.Finish("Launch failed. See the log for details.");
             }
         }
         catch (OperationCanceledException)
         {
             _logger.Info("Server join cancelled during preparation.");
-            StatusLabel.Text = "Join cancelled.";
         }
         catch (Exception ex)
         {
+            status.Finish("Join failed. See the log for details.");
             _logger.Exception($"Launch flow failed for {server.Address}:{server.Port}", ex);
             _logger.Error($"Join failed unexpectedly. See {_logger.LogFilePath} for details.");
         }
@@ -4654,67 +4748,91 @@ public partial class MainWindow : Window
         return result && !cancelled;
     }
 
-    private async Task<bool> DownloadStableVersionAsync(string version)
+    private async Task<bool> DownloadStableVersionAsync(string version, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (!_stableReleaseService.TryCreateReleaseManifestForVersion(version, out var release, out var errorMessage))
         {
             await ShowMessageAsync("Stable Download Unavailable", errorMessage ?? "Automatic stable installs are not available on this platform yet.");
             return false;
         }
 
-        try
+        var configuredStablePath = _settings.Settings.ZandronumPath;
+        if (string.IsNullOrWhiteSpace(configuredStablePath) || !File.Exists(configuredStablePath))
         {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = release.DownloadUrl,
-                UseShellExecute = true
-            });
-        }
-        catch (Exception ex)
-        {
-            await ShowMessageAsync("Browser Launch Failed", $"Could not open the official Zandronum download in your browser:\n{ex.Message}");
+            await ShowMessageAsync("Stable Path Missing", "Configure a stable Zandronum executable in Settings before installing another stable version.");
             return false;
         }
 
-        var readyToExtract = await ShowConfirmDialogAsync(
-            "Choose Downloaded Archive",
-            $"Your browser should now be downloading the official Zandronum {release.Version} archive. Save it wherever you want.\n\nClick Yes when the download finishes and you are ready to let ZScape extract it.");
-
-        if (!readyToExtract)
-        {
-            return false;
-        }
-
-        var archiveFiles = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = $"Select the downloaded Zandronum {release.Version} archive",
-            AllowMultiple = false,
-            FileTypeFilter =
-            [
-                new FilePickerFileType("Zandronum Archive") { Patterns = _stableReleaseService.GetArchivePickerPatterns(release) },
-                new FilePickerFileType("All Files") { Patterns = ["*"] }
-            ]
-        });
-
-        if (archiveFiles.Count == 0)
-        {
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(_settings.Settings.ZandronumPath) || !File.Exists(_settings.Settings.ZandronumPath))
-        {
-            await ShowMessageAsync("Stable Path Missing", "ZScape needs your configured stable Zandronum executable before it can place archived stable builds.");
-            return false;
-        }
-
-        var installDirectory = _stableReleaseService.GetArchivedVersionInstallPath(_settings.Settings.ZandronumPath, release.Version);
-        if (string.IsNullOrEmpty(installDirectory))
+        var hasConfiguredVersion = _stableReleaseService.TryGetInstalledStableVersion(
+            configuredStablePath,
+            out var configuredVersion,
+            out _);
+        var installId = Guid.NewGuid().ToString("N");
+        var promotesToCurrentInstall = !hasConfiguredVersion
+            || _stableReleaseService.CompareStableVersions(release.Version, configuredVersion) > 0;
+        var primaryInstallDirectory = _stableReleaseService.GetPrimaryInstallDirectory(configuredStablePath);
+        var oldVersionsRootDirectory = _stableReleaseService.GetOldVersionsRootPath(configuredStablePath);
+        var oldVersionsInsidePrimary = !string.IsNullOrWhiteSpace(primaryInstallDirectory)
+            && !string.IsNullOrWhiteSpace(oldVersionsRootDirectory)
+            && PathResolver.DirectoryPathsEqual(
+                Path.GetDirectoryName(oldVersionsRootDirectory),
+                primaryInstallDirectory);
+        var installDirectory = promotesToCurrentInstall
+            ? primaryInstallDirectory
+            : _stableReleaseService.GetOldVersionInstallPath(configuredStablePath, release.Version);
+        if (string.IsNullOrWhiteSpace(installDirectory))
         {
             await ShowMessageAsync("Stable Install Folder Unavailable", "ZScape could not determine where to store the requested stable version.");
             return false;
         }
 
-        if (Directory.Exists(installDirectory) && Directory.EnumerateFileSystemEntries(installDirectory).Any())
+        if (promotesToCurrentInstall && string.IsNullOrWhiteSpace(primaryInstallDirectory))
+        {
+            await ShowMessageAsync("Stable Install Folder Unavailable", "ZScape could not determine the configured stable install folder.");
+            return false;
+        }
+
+        if (File.Exists(installDirectory))
+        {
+            await ShowMessageAsync("Stable Install Folder Unavailable", $"The install destination is a file and cannot be used as a folder:\n{installDirectory}");
+            return false;
+        }
+
+        var oldConfiguredVersionDirectory = promotesToCurrentInstall
+            ? hasConfiguredVersion
+                ? _stableReleaseService.GetOldVersionInstallPath(configuredStablePath, configuredVersion)
+                : _stableReleaseService.GetUnidentifiedOldVersionInstallPath(configuredStablePath, installId)
+            : null;
+        if (promotesToCurrentInstall && string.IsNullOrWhiteSpace(oldConfiguredVersionDirectory))
+        {
+            await ShowMessageAsync("Old Version Folder Unavailable", "ZScape could not determine where to move the current stable version.");
+            return false;
+        }
+
+        if (promotesToCurrentInstall
+            && PathResolver.DirectoryPathsEqual(primaryInstallDirectory!, oldConfiguredVersionDirectory!))
+        {
+            await ShowMessageAsync("Old Version Folder Unavailable", "The configured install folder cannot be moved inside itself. Choose a dedicated Zandronum install folder in Settings.");
+            return false;
+        }
+
+        var existingOldVersionExecutable = promotesToCurrentInstall && Directory.Exists(oldConfiguredVersionDirectory)
+            ? PathResolver.FindZandronumExecutable(oldConfiguredVersionDirectory, executableName: release.ExecutableName)
+            : null;
+        var replacementDirectory = promotesToCurrentInstall
+            ? (existingOldVersionExecutable == null ? oldConfiguredVersionDirectory : null)
+            : installDirectory;
+        if (!string.IsNullOrWhiteSpace(replacementDirectory) && File.Exists(replacementDirectory))
+        {
+            await ShowMessageAsync("Stable Install Folder Unavailable", $"The install destination is a file and cannot be used as a folder:\n{replacementDirectory}");
+            return false;
+        }
+
+        if (!promotesToCurrentInstall
+            && Directory.Exists(installDirectory)
+            && Directory.EnumerateFileSystemEntries(installDirectory).Any())
         {
             var confirmed = await ShowConfirmDialogAsync(
                 "Overwrite Existing Folder",
@@ -4724,36 +4842,420 @@ public partial class MainWindow : Window
             {
                 return false;
             }
+        }
 
-            try
+        if (promotesToCurrentInstall
+            && !string.IsNullOrWhiteSpace(replacementDirectory)
+            && Directory.Exists(replacementDirectory)
+            && Directory.EnumerateFileSystemEntries(replacementDirectory).Any())
+        {
+            var confirmed = await ShowConfirmDialogAsync(
+                "Replace Incomplete Old Version Folder",
+                $"{replacementDirectory}\n\nexists but does not contain a usable Zandronum {configuredVersion} install. Replace it with the current install? The current version will be moved there after the new version is ready.");
+
+            if (!confirmed)
             {
-                Directory.Delete(installDirectory, recursive: true);
-            }
-            catch (Exception ex)
-            {
-                await ShowMessageAsync("Unable To Replace Folder", $"Could not clear the existing install folder:\n{ex.Message}");
                 return false;
             }
         }
 
-        var archivePath = archiveFiles[0].Path.LocalPath;
-        var installResult = await ShowStableInstallProgressAsync(release, archivePath, installDirectory);
-        if (installResult == null)
+        var installParentDirectory = Path.GetDirectoryName(installDirectory);
+        if (string.IsNullOrWhiteSpace(installParentDirectory))
         {
+            await ShowMessageAsync("Stable Install Folder Unavailable", "ZScape could not determine the parent folder for the stable version.");
             return false;
         }
 
-        await ShowMessageAsync(
-            "Zandronum Installed",
-            $"Zandronum {installResult.Version} was installed successfully.\n\nExecutable:\n{installResult.ExecutablePath}");
+        var stagingDirectory = Path.Combine(
+            installParentDirectory,
+            installDirectory.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+                ? $".zscape-installing-{installId}.app"
+                : $".zscape-installing-{installId}");
+        var installResult = await ShowStableInstallProgressAsync(
+            release,
+            null,
+            stagingDirectory,
+            cancellationToken);
+        if (installResult == null)
+        {
+            TryDeleteDirectory(stagingDirectory);
+            return false;
+        }
+
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!string.Equals(_settings.Settings.ZandronumPath, configuredStablePath, pathComparison))
+        {
+            TryDeleteDirectory(stagingDirectory);
+            await ShowMessageAsync(
+                "Stable Path Changed",
+                "The configured stable install changed while ZScape was downloading. The new version was discarded; join again to install it into the updated location.");
+            return false;
+        }
+
+        ZandronumConfigSyncService.Instance.CopyIniFilesFromExecutable(
+            configuredStablePath,
+            installResult.ExecutablePath,
+            overwriteExisting: true);
+        if (existingOldVersionExecutable != null)
+        {
+            ZandronumConfigSyncService.Instance.CopyIniFilesFromExecutable(
+                configuredStablePath,
+                existingOldVersionExecutable,
+                overwriteExisting: true);
+        }
+
+        var targetBackupDirectory = Path.Combine(installParentDirectory, $".zscape-target-backup-{installId}");
+        var currentInstallBackupDirectory = Path.Combine(installParentDirectory, $".zscape-current-backup-{installId}");
+        var oldVersionBackupDirectory = string.IsNullOrWhiteSpace(oldConfiguredVersionDirectory)
+            ? null
+            : Path.Combine(
+                installParentDirectory,
+                $".zscape-old-backup-{installId}");
+        var movedTargetToBackup = false;
+        var movedCurrentInstallToBackup = false;
+        var movedCurrentInstallToOldVersions = false;
+        var movedOldVersionsToNewInstall = false;
+        var movedIncompleteOldVersionToBackup = false;
+        var installedStagingDirectory = false;
+
+        try
+        {
+            if (promotesToCurrentInstall && oldVersionsInsidePrimary)
+            {
+                Directory.Move(primaryInstallDirectory!, currentInstallBackupDirectory);
+                movedCurrentInstallToBackup = true;
+
+                Directory.Move(stagingDirectory, installDirectory);
+                installedStagingDirectory = true;
+
+                var previousOldVersionsDirectory = Path.Combine(
+                    currentInstallBackupDirectory,
+                    ZandronumStableReleaseService.OldVersionsFolderName);
+                var newOldVersionsDirectory = Path.Combine(
+                    installDirectory,
+                    ZandronumStableReleaseService.OldVersionsFolderName);
+                if (Directory.Exists(newOldVersionsDirectory))
+                {
+                    throw new IOException(
+                        $"The new stable archive unexpectedly contains a {ZandronumStableReleaseService.OldVersionsFolderName} folder.");
+                }
+
+                if (Directory.Exists(previousOldVersionsDirectory))
+                {
+                    Directory.Move(previousOldVersionsDirectory, newOldVersionsDirectory);
+                    movedOldVersionsToNewInstall = true;
+                }
+                else
+                {
+                    Directory.CreateDirectory(newOldVersionsDirectory);
+                }
+
+                if (Directory.Exists(oldConfiguredVersionDirectory)
+                    && existingOldVersionExecutable == null)
+                {
+                    Directory.Move(oldConfiguredVersionDirectory, oldVersionBackupDirectory!);
+                    movedIncompleteOldVersionToBackup = true;
+                }
+
+                if (existingOldVersionExecutable == null)
+                {
+                    Directory.Move(currentInstallBackupDirectory, oldConfiguredVersionDirectory!);
+                    movedCurrentInstallToOldVersions = true;
+                }
+            }
+            else if (promotesToCurrentInstall)
+            {
+                var oldVersionsParent = Path.GetDirectoryName(oldConfiguredVersionDirectory!);
+                if (string.IsNullOrWhiteSpace(oldVersionsParent))
+                    throw new InvalidOperationException($"The {ZandronumStableReleaseService.OldVersionsFolderName} destination has no parent folder.");
+                Directory.CreateDirectory(oldVersionsParent);
+
+                if (Directory.Exists(oldConfiguredVersionDirectory)
+                    && existingOldVersionExecutable == null)
+                {
+                    Directory.Move(oldConfiguredVersionDirectory, oldVersionBackupDirectory!);
+                    movedIncompleteOldVersionToBackup = true;
+                }
+
+                if (existingOldVersionExecutable != null)
+                {
+                    Directory.Move(primaryInstallDirectory!, currentInstallBackupDirectory);
+                    movedCurrentInstallToBackup = true;
+                }
+                else
+                {
+                    Directory.Move(primaryInstallDirectory!, oldConfiguredVersionDirectory!);
+                    movedCurrentInstallToOldVersions = true;
+                }
+            }
+            else if (Directory.Exists(installDirectory))
+            {
+                Directory.Move(installDirectory, targetBackupDirectory);
+                movedTargetToBackup = true;
+            }
+
+            if (!installedStagingDirectory)
+            {
+                Directory.Move(stagingDirectory, installDirectory);
+                installedStagingDirectory = true;
+            }
+
+            var relativeExecutablePath = Path.GetRelativePath(stagingDirectory, installResult.ExecutablePath);
+            var finalExecutablePath = Path.Combine(installDirectory, relativeExecutablePath);
+            if (!File.Exists(finalExecutablePath))
+                throw new FileNotFoundException("The stable executable was not found after moving the install.", finalExecutablePath);
+
+            if (promotesToCurrentInstall)
+            {
+                var previousInstallDataDirectory = movedCurrentInstallToOldVersions
+                    ? oldConfiguredVersionDirectory!
+                    : currentInstallBackupDirectory;
+                _settings.Settings.ZandronumPath = finalExecutablePath;
+                _settings.Save();
+                PreserveUserDataFromPreviousInstall(
+                    primaryInstallDirectory!,
+                    previousInstallDataDirectory,
+                    installDirectory,
+                    _settings.Settings);
+                _screenshotMonitor.StartMonitoring();
+            }
+
+            if (movedTargetToBackup)
+                TryDeleteDirectory(targetBackupDirectory);
+            if (movedCurrentInstallToBackup)
+                TryDeleteDirectory(currentInstallBackupDirectory);
+            if (movedIncompleteOldVersionToBackup)
+                TryDeleteDirectory(oldVersionBackupDirectory!);
+
+            _logger.Info(promotesToCurrentInstall
+                ? hasConfiguredVersion
+                    ? $"Installed Zandronum {release.Version} as the current stable version at {finalExecutablePath}; preserved {configuredVersion} in {ZandronumStableReleaseService.OldVersionsFolderName}."
+                    : $"Installed Zandronum {release.Version} as the current stable version at {finalExecutablePath}; preserved the unrecognized previous install in {ZandronumStableReleaseService.OldVersionsFolderName}."
+                : $"Installed older Zandronum {release.Version} to {ZandronumStableReleaseService.OldVersionsFolderName} at {finalExecutablePath}.");
+        }
+        catch (Exception ex)
+        {
+            if (promotesToCurrentInstall && oldVersionsInsidePrimary)
+            {
+                if (movedCurrentInstallToOldVersions)
+                {
+                    TryRestoreDirectory(
+                        oldConfiguredVersionDirectory!,
+                        currentInstallBackupDirectory,
+                        "the previous current stable install");
+                }
+
+                if (movedOldVersionsToNewInstall)
+                {
+                    TryRestoreDirectory(
+                        Path.Combine(installDirectory, ZandronumStableReleaseService.OldVersionsFolderName),
+                        Path.Combine(currentInstallBackupDirectory, ZandronumStableReleaseService.OldVersionsFolderName),
+                        $"the previous {ZandronumStableReleaseService.OldVersionsFolderName} folder");
+                }
+
+                if (installedStagingDirectory)
+                    TryRestoreDirectory(installDirectory, stagingDirectory, "the new stable install");
+                if (movedCurrentInstallToBackup)
+                    TryRestoreDirectory(currentInstallBackupDirectory, primaryInstallDirectory!, "the previous current stable install");
+                if (movedIncompleteOldVersionToBackup)
+                    TryRestoreDirectory(oldVersionBackupDirectory!, oldConfiguredVersionDirectory!, $"the previous {ZandronumStableReleaseService.OldVersionsFolderName} folder");
+            }
+            else
+            {
+                if (installedStagingDirectory)
+                    TryRestoreDirectory(installDirectory, stagingDirectory, "the new stable install");
+                if (movedCurrentInstallToOldVersions)
+                    TryRestoreDirectory(oldConfiguredVersionDirectory!, primaryInstallDirectory!, "the previous current stable install");
+                if (movedCurrentInstallToBackup)
+                    TryRestoreDirectory(currentInstallBackupDirectory, primaryInstallDirectory!, "the previous current stable install");
+                if (movedTargetToBackup)
+                    TryRestoreDirectory(targetBackupDirectory, installDirectory, $"the previous {ZandronumStableReleaseService.OldVersionsFolderName} install");
+                if (movedIncompleteOldVersionToBackup)
+                    TryRestoreDirectory(oldVersionBackupDirectory!, oldConfiguredVersionDirectory!, $"the previous {ZandronumStableReleaseService.OldVersionsFolderName} folder");
+            }
+
+            TryDeleteDirectory(stagingDirectory);
+            await ShowMessageAsync("Stable Install Failed", ex.Message);
+            return false;
+        }
+
+        if (promotesToCurrentInstall)
+        {
+            await Task.Run(
+                () => LoadWadSettings(_settings.Settings, cancellationToken),
+                cancellationToken);
+        }
 
         return true;
     }
 
+    private void PreserveUserDataFromPreviousInstall(
+        string previousPrimaryDirectory,
+        string previousInstallDataDirectory,
+        string newPrimaryDirectory,
+        AppSettings settings)
+    {
+        var relativeDirectories = new HashSet<string>(PathResolver.DirectoryPathComparer);
+
+        void AddPathInsidePrimary(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return;
+
+            try
+            {
+                var normalizedRoot = PathResolver.NormalizeDirectoryPath(previousPrimaryDirectory);
+                var normalizedPath = PathResolver.NormalizeDirectoryPath(path);
+                var relativePath = Path.GetRelativePath(normalizedRoot, normalizedPath);
+                if (relativePath == "."
+                    || (!Path.IsPathRooted(relativePath)
+                        && relativePath != ".."
+                        && !relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                        && !relativePath.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal)))
+                {
+                    relativeDirectories.Add(relativePath);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning($"Could not preserve configured data folder '{path}': {ex.Message}");
+            }
+        }
+
+        AddPathInsidePrimary(Path.Combine(previousPrimaryDirectory, PathResolver.TestingVersionsFolderName));
+        AddPathInsidePrimary(Path.Combine(previousPrimaryDirectory, PathResolver.LegacyTestingVersionsFolderName));
+        AddPathInsidePrimary(Path.Combine(previousPrimaryDirectory, PathResolver.ScreenshotsFolderName));
+        AddPathInsidePrimary(settings.ZandronumTestingPath);
+        AddPathInsidePrimary(settings.ScreenshotConsolidationPath);
+        AddPathInsidePrimary(settings.WadDownloadPath);
+        foreach (var searchPath in settings.WadSearchPaths)
+            AddPathInsidePrimary(searchPath);
+
+        foreach (var relativeDirectory in relativeDirectories)
+        {
+            var sourceDirectory = relativeDirectory == "."
+                ? previousInstallDataDirectory
+                : Path.Combine(previousInstallDataDirectory, relativeDirectory);
+            if (!Directory.Exists(sourceDirectory))
+                continue;
+
+            var targetDirectory = relativeDirectory == "."
+                ? newPrimaryDirectory
+                : Path.Combine(newPrimaryDirectory, relativeDirectory);
+
+            if (relativeDirectory == ".")
+            {
+                CopyRootWadFiles(sourceDirectory, targetDirectory);
+            }
+            else
+            {
+                MergeUserDirectory(sourceDirectory, targetDirectory);
+            }
+        }
+    }
+
+    private void CopyRootWadFiles(string sourceDirectory, string targetDirectory)
+    {
+        try
+        {
+            Directory.CreateDirectory(targetDirectory);
+            foreach (var sourceFile in Directory.GetFiles(sourceDirectory, "*", SearchOption.TopDirectoryOnly))
+            {
+                if (!WadExtensions.IsSupportedExtension(Path.GetExtension(sourceFile)))
+                    continue;
+
+                var targetFile = Path.Combine(targetDirectory, Path.GetFileName(sourceFile));
+                if (!File.Exists(targetFile))
+                    File.Move(sourceFile, targetFile);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Could not preserve WAD files from the previous stable folder: {ex.Message}");
+        }
+    }
+
+    private void MergeUserDirectory(string sourceDirectory, string targetDirectory)
+    {
+        if (!Directory.Exists(sourceDirectory))
+            return;
+
+        try
+        {
+            if (!Directory.Exists(targetDirectory))
+            {
+                var targetParent = Path.GetDirectoryName(targetDirectory);
+                if (!string.IsNullOrWhiteSpace(targetParent))
+                    Directory.CreateDirectory(targetParent);
+                Directory.Move(sourceDirectory, targetDirectory);
+                return;
+            }
+
+            foreach (var sourceFile in Directory.GetFiles(sourceDirectory, "*", SearchOption.TopDirectoryOnly))
+            {
+                var targetFile = Path.Combine(targetDirectory, Path.GetFileName(sourceFile));
+                if (!File.Exists(targetFile))
+                    File.Move(sourceFile, targetFile);
+            }
+
+            foreach (var sourceSubdirectory in Directory.GetDirectories(sourceDirectory, "*", new EnumerationOptions
+                     {
+                         RecurseSubdirectories = false,
+                         IgnoreInaccessible = true,
+                         AttributesToSkip = FileAttributes.ReparsePoint
+                     }))
+            {
+                MergeUserDirectory(
+                    sourceSubdirectory,
+                    Path.Combine(targetDirectory, Path.GetFileName(sourceSubdirectory)));
+            }
+
+            if (!Directory.EnumerateFileSystemEntries(sourceDirectory).Any())
+                Directory.Delete(sourceDirectory);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Could not preserve user data folder '{sourceDirectory}': {ex.Message}");
+        }
+    }
+
+    private void TryRestoreDirectory(string sourceDirectory, string targetDirectory, string description)
+    {
+        if (!Directory.Exists(sourceDirectory) || Directory.Exists(targetDirectory))
+            return;
+
+        try
+        {
+            Directory.Move(sourceDirectory, targetDirectory);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error($"Could not restore {description}: {ex.Message}");
+        }
+    }
+
+    private void TryDeleteDirectory(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning($"Could not remove temporary install folder '{directory}': {ex.Message}");
+        }
+    }
+
     private async Task<ZandronumStableReleaseService.InstallResult?> ShowStableInstallProgressAsync(
         ZandronumStableReleaseService.ReleaseManifest release,
-        string archivePath,
-        string installDirectory)
+        string? archivePath,
+        string installDirectory,
+        CancellationToken cancellationToken)
     {
         var progressWindow = new Window
         {
@@ -4810,10 +5312,12 @@ public partial class MainWindow : Window
             Children = { statusLabel, progressDetailLabel, speedLabel, etaLabel, progressBar, cancelButton }
         };
 
-        using var cts = new CancellationTokenSource();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var cancelled = false;
+        var operationCompleted = false;
         Exception? failure = null;
         ZandronumStableReleaseService.InstallResult? result = null;
+        var operationFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         cancelButton.Click += (_, _) =>
         {
@@ -4846,11 +5350,22 @@ public partial class MainWindow : Window
             });
         });
 
+        progressWindow.Closing += (_, _) =>
+        {
+            if (!operationCompleted)
+            {
+                cancelled = true;
+                cts.Cancel();
+            }
+        };
+
         progressWindow.Opened += async (_, _) =>
         {
             try
             {
-                result = await _stableReleaseService.InstallFromArchiveAsync(release, archivePath, installDirectory, progress, cts.Token);
+                result = archivePath == null
+                    ? await _stableReleaseService.DownloadAndInstallAsync(release, installDirectory, progress, cts.Token)
+                    : await _stableReleaseService.InstallFromArchiveAsync(release, archivePath, installDirectory, progress, cts.Token);
             }
             catch (OperationCanceledException)
             {
@@ -4862,14 +5377,18 @@ public partial class MainWindow : Window
             }
             finally
             {
+                operationCompleted = true;
                 if (progressWindow.IsVisible)
                 {
                     progressWindow.Close();
                 }
+
+                operationFinished.TrySetResult(true);
             }
         };
 
-        await progressWindow.ShowDialog(this);
+        progressWindow.Show(this);
+        await operationFinished.Task;
 
         if (failure != null)
         {
@@ -5151,7 +5670,7 @@ public partial class MainWindow : Window
             if (e.Success)
             {
                 _lastRefreshTime = DateTime.Now;
-                if (StatusLabel != null) StatusLabel.Text = $"Finished - {_lastRefreshTime:HH:mm:ss}";
+                if (StatusLabel != null) StatusLabel.Text = RefreshSummary(_lastRefreshTime.Value, _settings.Settings.TimeFormat);
                 UpdateAutoRefreshStatus();
                 UpdateServerList();
             }
@@ -5231,6 +5750,7 @@ public partial class MainWindow : Window
 
     private void ProcessPendingLogEntries()
     {
+        const int maxLogEntries = 1000;
         List<LogEntry> entriesToProcess;
 
         lock (_logLock)
@@ -5238,9 +5758,14 @@ public partial class MainWindow : Window
             if (_pendingLogEntries.Count == 0)
                 return;
 
-            entriesToProcess = [.. _pendingLogEntries];
+            entriesToProcess = _pendingLogEntries.GetRange(
+                Math.Max(0, _pendingLogEntries.Count - maxLogEntries),
+                Math.Min(_pendingLogEntries.Count, maxLogEntries));
             _pendingLogEntries.Clear();
         }
+
+        while (LogEntries.Count + entriesToProcess.Count > maxLogEntries)
+            LogEntries.RemoveAt(0);
 
         // Pre-create brushes once for efficiency
         var errorBrush = new SolidColorBrush(Color.FromRgb(255, 99, 71));
@@ -5250,9 +5775,9 @@ public partial class MainWindow : Window
 
         foreach (var entry in entriesToProcess)
         {
-            var timestamp = entry.Timestamp.ToString("HH:mm:ss");
+
             var level = entry.Level.ToString().ToUpperInvariant();
-            var text = $"[{timestamp}] [{level}] {entry.Message}";
+            var text = $"[{level}] {entry.Message}";
 
             IBrush color = entry.Level switch
             {
@@ -5263,19 +5788,9 @@ public partial class MainWindow : Window
                 _ => Brushes.White
             };
 
-            LogEntries.Add(new LogEntryViewModel(text, color));
+            LogEntries.Add(new LogEntryViewModel(entry.Timestamp, text, color, _settings.Settings.TimeFormat));
         }
 
-        // Trim excess entries efficiently (remove from start in one batch)
-        const int maxLogEntries = 1000;
-        if (LogEntries.Count > maxLogEntries)
-        {
-            int toRemove = LogEntries.Count - maxLogEntries;
-            for (int i = 0; i < toRemove; i++)
-            {
-                LogEntries.RemoveAt(0);
-            }
-        }
     }
 
     #endregion
@@ -5286,6 +5801,7 @@ public partial class MainWindow : Window
         SaveSettings();
         _serverListUpdateTimer.Stop();
         _logFlushTimer.Stop();
+        _waybarTimer.Stop();
         _alertTimer.Stop();
         _autoRefreshTimer.Stop();
         _countdownTimer.Stop();
@@ -6038,12 +6554,19 @@ public class WadViewModel : INotifyPropertyChanged
 /// </summary>
 public class LogEntryViewModel
 {
-    public string Text { get; }
+    private readonly DateTime _timestamp;
+    private readonly string _message;
+    public string Text { get; private set; } = "";
     public IBrush Color { get; }
 
-    public LogEntryViewModel(string text, IBrush color)
+    public LogEntryViewModel(DateTime timestamp, string message, IBrush color, ClockFormat format)
     {
-        Text = text;
+        _timestamp = timestamp;
+        _message = message;
         Color = color;
+        UpdateTimeFormat(format);
     }
+
+    public void UpdateTimeFormat(ClockFormat format) =>
+        Text = $"[{FormatUtils.FormatTime(_timestamp, format)}] {_message}";
 }

@@ -1,12 +1,42 @@
 using System;
+using System.Globalization;
 
 namespace ZScape.Utilities;
+
+public enum ClockFormat
+{
+    SystemDefault,
+    TwelveHour,
+    TwentyFourHour
+}
 
 /// <summary>
 /// Centralized formatting utilities to ensure consistency across the codebase.
 /// </summary>
 public static class FormatUtils
 {
+    public static string FormatTime(DateTime time, ClockFormat format, bool seconds = true) =>
+        FormatTime(time, format, seconds, SystemClock.Preference);
+
+    internal static string FormatTime(DateTime time, ClockFormat format, bool seconds, ClockFormat system)
+    {
+        if (format == ClockFormat.SystemDefault && system != ClockFormat.SystemDefault)
+        {
+            var info = CultureInfo.CurrentCulture.DateTimeFormat;
+            var pattern = seconds ? info.LongTimePattern : info.ShortTimePattern;
+            // Preserve local separators, spacing and day periods when the hour cycle agrees.
+            if (SystemClock.HourCycle(pattern) != system)
+                format = system;
+        }
+        return format switch
+        {
+            ClockFormat.TwelveHour => time.ToString(seconds ? "h:mm:ss tt" : "h:mm tt", CultureInfo.InvariantCulture),
+            ClockFormat.TwentyFourHour => time.ToString(seconds ? "HH:mm:ss" : "HH:mm", CultureInfo.InvariantCulture),
+            _ => time.ToString(seconds ? "T" : "t", CultureInfo.CurrentCulture)
+        };
+
+    }
+
     private static readonly string[] ByteSizeUnits = ["B", "KB", "MB", "GB", "TB"];
     
     /// <summary>

@@ -42,7 +42,7 @@ internal static class DomainThreadChecks
         {
             ["mirror.example"] = new DomainSettings { MaxThreads = 4, MinSegmentSizeKb = 256 },
             ["removed.example"] = new DomainSettings { MaxThreads = 8 }
-        }, () => new AppSettings(), () => { });
+        }, () => new AppSettings { MaxThreadsPerDomain = 64 }, () => { });
         var baseline = config.GetAllSettings();
         var edited = config.GetAllSettings().ToDictionary(pair => pair.Key, pair => pair.Value);
         config.UpdateThreadCount("https://MIRROR.example/wads", 32);
@@ -97,6 +97,15 @@ internal static class DomainThreadChecks
     {
         var global = new AppSettings { MaxThreadsPerFile = 4, DefaultMinSegmentSizeKb = 768 };
         var config = new DomainThreadConfig(new Dictionary<string, DomainSettings>(), () => global, () => { });
+        config.ApplyConfiguredChanges(new Dictionary<string, DomainSettings>
+        {
+            ["fixed.example"] = new DomainSettings { MaxThreads = 48, AdaptiveLearning = false }
+        }, config.GetAllSettings());
+        RegressionAssert.That(config.GetThreadCount("fixed.example") == 32 &&
+            config.GetEffectiveDomainBudgetSettings("fixed.example").MaxThreads == 32,
+            "The default server ceiling caps a 48-thread request at 32 even with adaptive learning off");
+
+        global.MaxThreadsPerDomain = 1024;
         var fallback = config.GetEffectiveDomainBudgetSettings("unknown.example");
         RegressionAssert.That(fallback is { MaxThreads: 32, MinSegmentSizeKb: 768, ShouldProbe: true, AdaptiveLearning: true },
             "Unknown domains retain the automatic budget, global segment size and adaptive defaults");
@@ -115,8 +124,13 @@ internal static class DomainThreadChecks
         RegressionAssert.That(config.GetEffectiveDomainBudgetSettings("small.example").ShouldProbe,
             "Known small adaptive budgets retain probing behavior");
         RegressionAssert.That(config.GetSettings("invalid.example") is { MaxThreads: 0, MinSegmentSizeKb: 64 } &&
-            config.GetSettings("large.example") is { MaxThreads: 5000, MinSegmentSizeKb: 4096 },
-            "Owner validation matches existing editor numeric limits without imposing a thread-cap ceiling");
+            config.GetSettings("large.example") is { MaxThreads: 1024, MinSegmentSizeKb: 4096 },
+            "Domain edits respect the maximum server ceiling and segment size limits");
+        global.MaxThreadsPerDomain = 16;
+        RegressionAssert.That(config.GetEffectiveDomainBudgetSettings("mirror.example").MaxThreads == 16 &&
+            config.GetEffectiveDomainBudgetSettings("unknown.example").MaxThreads == 16 &&
+            config.GetEffectiveThreadSettings("mirror.example").MaxThreads == 4,
+            "Lowering the ceiling limits existing and automatic budgets while retaining the smaller file cap");
         config.UpdateThreadCount("  ", 8);
         config.ReduceThreadCount("  ", 8);
         RegressionAssert.That(!config.GetAllSettings().ContainsKey(string.Empty),

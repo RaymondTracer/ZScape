@@ -10,6 +10,20 @@ internal static class JoinPreparationChecks
 {
     public static void Run()
     {
+        var label = new TextBlock();
+        using (var status = new MainWindow.JoinStatus(label))
+        {
+            RegressionAssert.That(label.Text == "Checking game installation...", "Join shows installation check");
+            status.Stage("Launching Zandronum...");
+            status.Finish("Zandronum launched.");
+        }
+        RegressionAssert.That(label.Text == "Zandronum launched.", "Launch result survives join cleanup");
+        using (new MainWindow.JoinStatus(label)) { }
+        RegressionAssert.That(label.Text == "Join cancelled.", "Early exit clears pending installation check");
+        using (new MainWindow.JoinStatus(label))
+            label.Text = "WAD verification failed.";
+        RegressionAssert.That(label.Text == "WAD verification failed.", "Join cleanup preserves verification error");
+
         CheckRequiredAndOptionalPreparation();
         CheckArchiveTraversalAndCancellation();
         CheckArchiveHashCacheAndProgress();

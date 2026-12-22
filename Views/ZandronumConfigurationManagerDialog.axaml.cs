@@ -10,6 +10,7 @@ using System.Runtime.CompilerServices;
 using ZScape.Controls;
 using ZScape.Models;
 using ZScape.Services;
+using ZScape.Utilities;
 
 namespace ZScape.Views;
 
@@ -127,7 +128,7 @@ public partial class ZandronumConfigurationManagerDialog : Window
             {
                 _versions.Clear();
                 foreach (var configuration in configurations)
-                    _versions.Add(new ConfigurationVersionRow(configuration));
+                    _versions.Add(new ConfigurationVersionRow(configuration, _settings.Settings.TimeFormat));
 
                 PopulateSectionChoices(sections);
 
@@ -641,13 +642,15 @@ public partial class ZandronumConfigurationManagerDialog : Window
     {
         private string _differenceDisplay = "—";
 
-        public ConfigurationVersionRow(ZandronumConfigurationVersion configuration)
+        public ConfigurationVersionRow(ZandronumConfigurationVersion configuration, ClockFormat timeFormat)
         {
             DisplayName = configuration.DisplayName;
             ConfigurationPath = configuration.ConfigurationPath;
             ConfigurationExists = configuration.ConfigurationExists;
             StatusDisplay = configuration.StatusDisplay;
-            LastModifiedDisplay = configuration.LastModifiedDisplay;
+            LastModifiedDisplay = configuration.LastWriteTimeUtc?.ToLocalTime() is DateTime local
+                ? $"{local:d} {FormatUtils.FormatTime(local, timeFormat, seconds: false)}"
+                : "-";
         }
 
         public string DisplayName { get; }

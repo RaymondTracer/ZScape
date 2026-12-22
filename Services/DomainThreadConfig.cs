@@ -115,10 +115,12 @@ public class DomainThreadConfig
 
         lock (_lock)
         {
+            var serverCeiling = NormalizeMaxThreadsPerDomain(globalSettings.MaxThreadsPerDomain);
+            var automaticBudget = Math.Min(32, serverCeiling);
             if (!_domainSettings.TryGetValue(domain, out var settings))
             {
                 return (
-                    32,
+                    automaticBudget,
                     globalSettings.DefaultMinSegmentSizeKb,
                     true,
                     true);
@@ -126,7 +128,8 @@ public class DomainThreadConfig
 
             var maxThreads = settings.MaxThreads > 0
                 ? settings.MaxThreads
-                : 32;
+                : automaticBudget;
+            maxThreads = Math.Clamp(maxThreads, 1, serverCeiling);
             var minSegmentSizeKb = settings.MinSegmentSizeKb > 0
                 ? settings.MinSegmentSizeKb
                 : globalSettings.DefaultMinSegmentSizeKb;
@@ -143,6 +146,79 @@ public class DomainThreadConfig
     }
 
     /// <summary>
+    /// Raises an adaptive domain budget by one connection for a downloader
+    /// instance's first use of that domain. Returns false when learning is off
+    /// or the global per-domain ceiling has been reached.
+    /// </summary>
+    public bool TryIncreaseThreadCountForProbe(
+        string domain,
+        out int previousCount,
+        out int newCount)
+    {
+        domain = NormalizeDomain(domain);
+        previousCount = 0;
+        newCount = 0;
+        if (domain.Length == 0)
+            return false;
+
+        var globalSettings = _getGlobalSettings();
+        var serverCeiling = NormalizeMaxThreadsPerDomain(globalSettings.MaxThreadsPerDomain);
+        lock (_lock)
+        {
+            var hasSettings = _domainSettings.TryGetValue(domain, out var settings);
+            if (hasSettings && !settings!.AdaptiveLearning)
+                return false;
+
+            previousCount = hasSettings
+                ? settings!.MaxThreads > 0
+                    ? Math.Min(settings.MaxThreads, serverCeiling)
+                    : Math.Min(32, serverCeiling)
+                : Math.Min(32, serverCeiling);
+            if (previousCount >= serverCeiling)
+                return false;
+
+            if (!hasSettings)
+            {
+                settings = new DomainSettings();
+                _domainSettings.Add(domain, settings);
+            }
+
+            newCount = previousCount + 1;
+            settings!.MaxThreads = newCount;
+            _saveSettings();
+            return true;
+        }
+    }
+
+    /// <summary>Restores the last known budget after an adaptive probe fails.</summary>
+    public void RestoreThreadCountAfterProbe(string domain, int threadCount)
+    {
+        domain = NormalizeDomain(domain);
+        if (domain.Length == 0)
+            return;
+
+        var globalSettings = _getGlobalSettings();
+        threadCount = Math.Clamp(
+            threadCount,
+            1,
+            NormalizeMaxThreadsPerDomain(globalSettings.MaxThreadsPerDomain));
+        lock (_lock)
+        {
+            if (!_domainSettings.TryGetValue(domain, out var settings))
+            {
+                settings = new DomainSettings();
+                _domainSettings.Add(domain, settings);
+            }
+
+            if (!settings.AdaptiveLearning)
+                return;
+
+            settings.MaxThreads = threadCount;
+            _saveSettings();
+        }
+    }
+
+    /// <summary>
     /// Updates the thread count for a domain after a successful probe/download.
     /// Only updates if adaptive learning is enabled for the domain.
     /// </summary>
@@ -152,7 +228,9 @@ public class DomainThreadConfig
         if (domain.Length == 0)
             return;
 
-        threadCount = NormalizeMaxThreads(threadCount);
+        var serverCeiling = NormalizeMaxThreadsPerDomain(
+            _getGlobalSettings().MaxThreadsPerDomain);
+        threadCount = Math.Clamp(NormalizeMaxThreads(threadCount), 0, serverCeiling);
         lock (_lock)
         {
             if (!_domainSettings.TryGetValue(domain, out var settings))
@@ -182,6 +260,8 @@ public class DomainThreadConfig
         if (domain.Length == 0)
             return reducedCount;
 
+        var globalSettings = _getGlobalSettings();
+        var serverCeiling = NormalizeMaxThreadsPerDomain(globalSettings.MaxThreadsPerDomain);
         lock (_lock)
         {
             if (!_domainSettings.TryGetValue(domain, out var settings))
@@ -189,17 +269,29 @@ public class DomainThreadConfig
                 settings = new DomainSettings();
                 _domainSettings[domain] = settings;
             }
+
+            var currentBudget = settings.MaxThreads > 0
+                ? Math.Min(settings.MaxThreads, serverCeiling)
+                : Math.Min(32, serverCeiling);
+
+            // Several files from one host can fail at the same time. Only the
+            // first failure should halve the budget used by that batch.
+            if (currentBudget < currentThreads)
+            {
+                return currentBudget;
+            }
             
             // Only reduce thread count if adaptive learning is enabled
             if (settings.AdaptiveLearning)
             {
+                reducedCount = Math.Max(1, currentBudget / 2);
                 settings.MaxThreads = reducedCount;
                 _warningLog?.Invoke($"Domain {domain}: Reduced threads from {currentThreads} to {reducedCount}");
             }
             else
             {
                 // Keep using current max, just log the failure
-                reducedCount = settings.MaxThreads;
+                reducedCount = currentBudget;
                 _verboseLog?.Invoke($"Domain {domain}: Connection issue (adaptive learning disabled, keeping {reducedCount} threads)");
             }
             
@@ -231,6 +323,14 @@ public class DomainThreadConfig
     {
         var edited = CreateNormalizedSnapshot(editedSettings);
         var original = CreateNormalizedSnapshot(originalSettings);
+        var serverCeiling = NormalizeMaxThreadsPerDomain(
+            _getGlobalSettings().MaxThreadsPerDomain);
+        foreach (var settings in edited.Values)
+        {
+            if (settings.MaxThreads > 0)
+                settings.MaxThreads = Math.Min(settings.MaxThreads, serverCeiling);
+        }
+
         lock (_lock)
         {
             foreach (var domain in original.Keys)
@@ -278,6 +378,9 @@ public class DomainThreadConfig
     }
 
     internal static int NormalizeMaxThreads(int maxThreads) => Math.Max(0, maxThreads);
+
+    internal static int NormalizeMaxThreadsPerDomain(int maxThreads) =>
+        Math.Clamp(maxThreads, 1, 1024);
 
     internal static int NormalizeMinSegmentSizeKb(int minSegmentSizeKb) =>
         minSegmentSizeKb <= 0 ? 0 : Math.Clamp(minSegmentSizeKb, 64, 4096);

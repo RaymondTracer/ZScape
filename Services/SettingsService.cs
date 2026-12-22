@@ -58,6 +58,7 @@ public class SettingsService
     public void Load()
     {
         _isLoading = true;
+        var settingsMigrated = false;
         try
         {
             if (File.Exists(_settingsPath))
@@ -67,7 +68,7 @@ public class SettingsService
                 if (loaded != null)
                 {
                     using var doc = JsonDocument.Parse(json);
-                    NormalizeLoadedSettings(loaded, doc.RootElement);
+                    settingsMigrated = NormalizeLoadedSettings(loaded, doc.RootElement);
                     _settings = loaded;
                 }
             }
@@ -80,11 +81,15 @@ public class SettingsService
         {
             _isLoading = false;
         }
+
+        if (settingsMigrated)
+            Save();
     }
 
-    private static void NormalizeLoadedSettings(AppSettings settings, JsonElement settingsJson)
+    private static bool NormalizeLoadedSettings(AppSettings settings, JsonElement settingsJson)
     {
         ApplyLegacySettingsCompatibility(settings, settingsJson);
+        var testingPathMigrated = MigrateLegacyDefaultTestingVersionsPath(settings);
         settings.CurrentFilter ??= new ServerFilter();
         settings.FilterPresets ??= [];
         settings.ColumnWidths ??= [];
@@ -99,6 +104,9 @@ public class SettingsService
         settings.ManualServers ??= [];
         settings.WadSearchPaths = PathResolver.DistinctDirectoryPaths(settings.WadSearchPaths ?? []);
         settings.DownloadSites ??= [];
+        if (!Enum.IsDefined(settings.TimeFormat))
+            settings.TimeFormat = ClockFormat.SystemDefault;
+        settings.MaxThreadsPerDomain = Math.Clamp(settings.MaxThreadsPerDomain, 1, 1024);
         settings.FavoriteServerNameRules = NormalizeRules(settings.FavoriteServerNameRules);
         settings.HiddenServerNameRules = NormalizeRules(settings.HiddenServerNameRules);
         settings.SavedLaunchGameConfigs ??= [];
@@ -117,6 +125,63 @@ public class SettingsService
         {
             NormalizeFilter(preset);
         }
+
+        return testingPathMigrated;
+    }
+
+    private static bool MigrateLegacyDefaultTestingVersionsPath(AppSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(settings.ZandronumPath)
+            || string.IsNullOrWhiteSpace(settings.ZandronumTestingPath))
+        {
+            return false;
+        }
+
+        string? stableDirectory;
+        try
+        {
+            stableDirectory = Path.GetDirectoryName(settings.ZandronumPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(stableDirectory))
+            return false;
+
+        var legacyPath = Path.Combine(
+            stableDirectory,
+            PathResolver.LegacyTestingVersionsFolderName);
+        if (!PathResolver.DirectoryPathsEqual(settings.ZandronumTestingPath, legacyPath))
+            return false;
+
+        var newPath = Path.Combine(stableDirectory, PathResolver.TestingVersionsFolderName);
+        if (Directory.Exists(legacyPath))
+        {
+            if (Directory.Exists(newPath))
+            {
+                LoggingService.Instance.Warning(
+                    $"Could not migrate the default testing folder because both '{legacyPath}' and '{newPath}' exist. Keeping the configured legacy path.");
+                return false;
+            }
+
+            try
+            {
+                Directory.Move(legacyPath, newPath);
+            }
+            catch (Exception ex)
+            {
+                LoggingService.Instance.Warning(
+                    $"Could not rename the default testing folder from '{legacyPath}' to '{newPath}': {ex.Message}");
+                return false;
+            }
+        }
+
+        settings.ZandronumTestingPath = newPath;
+        LoggingService.Instance.Info(
+            $"Updated the default testing folder to '{newPath}'.");
+        return true;
     }
 
     private static void NormalizeLaunchConfig(LaunchGameConfig? config)
@@ -586,6 +651,12 @@ public class AppSettings
     
     /// <summary>Global maximum threads per file. 0 = no global limit (use per-domain settings).</summary>
     public int MaxThreadsPerFile { get; set; } = 0;
+
+    /// <summary>
+    /// Hard ceiling for aggregate download connections to one server. Adaptive
+    /// domains may test above their last known budget, but never above this cap.
+    /// </summary>
+    public int MaxThreadsPerDomain { get; set; } = 32;
     
     /// <summary>Default minimum segment size in KB for new domains.</summary>
     public int DefaultMinSegmentSizeKb { get; set; } = 256;
@@ -641,6 +712,9 @@ public class AppSettings
     public bool ShowFavoritesOnly { get; set; }
 
     // Appearance
+    /// <summary>Clock used for local times in the interface.</summary>
+    public ClockFormat TimeFormat { get; set; } = ClockFormat.SystemDefault;
+
     /// <summary>Application theme (Dark or Light).</summary>
     public AppTheme Theme { get; set; } = AppTheme.Dark;
 

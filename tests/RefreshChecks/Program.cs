@@ -17,10 +17,15 @@ internal static class Program
     }
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         AppBuilder.Configure<Application>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
         Application.Current!.Styles.Add(new Avalonia.Themes.Fluent.FluentTheme());
+        if (args is ["--join-preparation"])
+        {
+            JoinPreparationChecks.Run();
+            return;
+        }
         WadPathChecks.Run();
         DomainThreadChecks.Run();
         ServerRefreshChecks.Run();

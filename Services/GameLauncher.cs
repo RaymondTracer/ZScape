@@ -840,7 +840,7 @@ public class GameLauncher : IDisposable
 
     /// <summary>
     /// Gets the root path for testing versions.
-    /// Falls back to {ZandronumPath}/TestingVersions/ if not explicitly configured.
+    /// Falls back to {ZandronumPath}/Test Versions/ if not explicitly configured.
     /// </summary>
     public string? GetTestingRootPath() => PathResolver.GetTestingVersionsPath();
 
@@ -926,7 +926,7 @@ public class GameLauncher : IDisposable
             return configuredStablePath;
         }
 
-        return stableReleaseService.GetInstalledArchivedExecutablePath(configuredStablePath, requiredVersion);
+        return stableReleaseService.GetInstalledOldVersionExecutablePath(configuredStablePath, requiredVersion);
     }
 
     /// <summary>
@@ -1343,50 +1343,12 @@ public class GameLauncher : IDisposable
     private void CopyConfigFilesToTestingVersion(string testingVersionFolder)
     {
         var settings = SettingsService.Instance.Settings;
-        
-        // Get the base Zandronum directory (where the stable exe is located)
-        if (string.IsNullOrEmpty(settings.ZandronumPath) || !File.Exists(settings.ZandronumPath))
-        {
-            LoggingService.Instance.Verbose("No base Zandronum path configured, skipping config file copy.");
-            return;
-        }
 
-        var baseDir = Path.GetDirectoryName(settings.ZandronumPath);
-        if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir))
-        {
-            LoggingService.Instance.Verbose("Base Zandronum directory not found, skipping config file copy.");
-            return;
-        }
-
-        // Copy all .ini files from the base directory
-        var iniFiles = Directory.GetFiles(baseDir, "*.ini", SearchOption.TopDirectoryOnly);
-        var copiedCount = 0;
-
-        foreach (var iniFile in iniFiles)
-        {
-            var fileName = Path.GetFileName(iniFile);
-            var targetPath = Path.Combine(testingVersionFolder, fileName);
-            
-            try
-            {
-                // Only copy if target doesn't exist (don't overwrite user's testing config)
-                if (!File.Exists(targetPath))
-                {
-                    File.Copy(iniFile, targetPath);
-                    copiedCount++;
-                    LoggingService.Instance.Verbose($"Copied config file: {fileName}");
-                }
-            }
-            catch (Exception ex)
-            {
-                LoggingService.Instance.Warning($"Failed to copy {fileName}: {ex.Message}");
-            }
-        }
-
-        if (copiedCount > 0)
-        {
-            LoggingService.Instance.Info($"Copied {copiedCount} configuration file(s) to testing version folder.");
-        }
+        var targetExecutable = PathResolver.FindZandronumExecutable(testingVersionFolder);
+        ZandronumConfigSyncService.Instance.CopyIniFilesFromExecutable(
+            settings.ZandronumPath,
+            targetExecutable ?? Path.Combine(testingVersionFolder, OperatingSystem.IsWindows() ? "zandronum.exe" : "zandronum"),
+            overwriteExisting: false);
     }
 
     /// <summary>

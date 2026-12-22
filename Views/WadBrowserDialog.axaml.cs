@@ -35,7 +35,8 @@ public class WadFileEntry : INotifyPropertyChanged
     public string NameWithExtension => Name + Extension;
 
     public string SizeDisplay => FormatSize(Size);
-    public string ModifiedDisplay => Modified.ToString("yyyy-MM-dd HH:mm");
+    public ClockFormat TimeFormat { get; init; }
+    public string ModifiedDisplay => $"{Modified:yyyy-MM-dd} {FormatUtils.FormatTime(Modified, TimeFormat, seconds: false)}";
     public bool IsHashCached => !string.IsNullOrWhiteSpace(CachedHash);
     public bool IsHashCachingExcluded => _isHashCachingExcluded;
     public string CachedMarker => IsHashCachingExcluded ? "Skip" : IsHashCached ? "✓" : string.Empty;
@@ -148,7 +149,7 @@ public partial class WadBrowserDialog : Window
         });
         WadListView.AddColumn(new ListViewColumn
         {
-            Key = "modified", Header = "Modified", Width = 130, MinWidth = 10,
+            Key = "modified", Header = "Modified", Width = 165, MinWidth = 10,
             BindingPath = "ModifiedDisplay",
             CanSort = true
         });
@@ -306,6 +307,7 @@ public partial class WadBrowserDialog : Window
                         Extension = Path.GetExtension(filePath).ToLowerInvariant(),
                         FullPath = filePath,
                         Size = fileInfo.Length,
+                        TimeFormat = _settings.Settings.TimeFormat,
                         Modified = fileInfo.LastWriteTime
                     };
 

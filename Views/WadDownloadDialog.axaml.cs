@@ -460,7 +460,7 @@ public partial class WadDownloadDialog : Window
     {
         var entry = new LogEntry
         {
-            Timestamp = DateTime.Now.ToString("HH:mm:ss"),
+            Timestamp = FormatUtils.FormatTime(DateTime.Now, SettingsService.Instance.Settings.TimeFormat),
             Level = level,
             Message = message
         };

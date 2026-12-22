@@ -97,7 +97,7 @@ internal static class VersionDiscoveryChecks
             "Canceled managed discovery does not return stale installation results");
 
         var stable = AddExecutable("configured-stable", "zandronum.exe");
-        var archivedStable = AddExecutable("configured-stable", "StableVersions", "3.2", "zandronum.exe");
+        var archivedStable = AddExecutable("configured-stable", "Old Versions", "3.2", "zandronum.exe");
         var lastLaunch = AddExecutable("external-launch", "zandronum.exe");
         var settings = new AppSettings
         {

@@ -22,6 +22,23 @@ build. ZScape runs on Windows, Linux, and macOS and currently targets .NET 10.
 - Search and sort connection history, reconnect to a previous server, or copy
   its address.
 
+### Clock preferences on Wayland
+
+Choose **Settings → General → Time format → System default** to follow the
+desktop clock. When the desktop provides no override, ZScape checks running
+Waybar instances every 15 seconds. It uses the main clock format, including
+generated JSONC files, named modules, and literal or wildcard includes.
+Explicit `-c` and `--config` paths take priority over default locations.
+
+For a custom module named `custom/clock`, `custom/time`, `custom/date`, or
+`custom/datetime`, ZScape recognizes literal `date` patterns and simple
+`cat` commands. To share a generator's output, end its command with
+`| tee "$XDG_RUNTIME_DIR/waybar-clock.json"`. Use a small file (up to 64 KiB)
+and replace it on each update. ZScape reads the time from plain text or the
+JSON `text` field without executing the command. A private pipe, an interactive
+alternate format, or an ambiguous time such as `09:30` alone cannot reliably
+identify the clock mode. Regional time applies when no clear choice is available.
+
 ### Launch and manage Zandronum
 
 - Join a server from the list, with password prompts, version checks, WAD
@@ -117,7 +134,7 @@ running executable. The directory must therefore be writable.
 - `runtime.log` contains runtime messages and unhandled exception details.
 
 When paths are left blank, the WAD download folder defaults to `WADs` beside the
-application. `TestingVersions` and `Screenshots` default to directories beside
+application. `Test Versions` and `Screenshots` default to directories beside
 the configured stable Zandronum install.
 
 Country lookup for otherwise unknown servers uses the rate-limited

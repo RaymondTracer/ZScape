@@ -20,6 +20,7 @@ internal static class WadDownloadChecks
         await CheckStopsProbingAfterSourceSucceedsAsync(fixture, timeout.Token);
         await CheckResumesDiscoveryAfterHashMismatchAsync(fixture, timeout.Token);
         await CheckFilenameMatchingAsync(fixture, timeout.Token);
+        await CheckAlternateServerArchiveFallbackAsync(fixture, timeout.Token);
         await CheckCancelledDownloadAsync(fixture, timeout.Token);
         await CheckAlternateExtensionIsNotProbedAsync(fixture, timeout.Token);
     }
@@ -308,6 +309,58 @@ internal static class WadDownloadChecks
                 StringComparison.OrdinalIgnoreCase) == true
             && !server.RequestedFileNames.Any(name => name == "archive.zip"),
             "Page sources do not match or probe a different extension with the same base name");
+    }
+
+    private static async Task CheckAlternateServerArchiveFallbackAsync(TestDirectory fixture, CancellationToken ct)
+    {
+        const string name = "wrapped.pk3";
+        const string archiveName = "wrapped.zip";
+        var expectedWad = CreateWad("PWAD");
+        var differentWad = CreateWad("IWAD");
+        var expectedHash = Convert.ToHexString(MD5.HashData(expectedWad)).ToLowerInvariant();
+        var differentHash = Convert.ToHexString(MD5.HashData(differentWad)).ToLowerInvariant();
+        var listing = Encoding.UTF8.GetBytes($"<a href=\"/{archiveName}\">Download</a>");
+        var destination = fixture.GetPath("alternate-server-archive");
+
+        await using var original = new DownloadServer(new Dictionary<string, byte[]>());
+        await using var different = new DownloadServer(new Dictionary<string, byte[]>());
+        await using var stale = new DownloadServer(new Dictionary<string, byte[]>
+        {
+            ["index.html"] = listing,
+            [archiveName] = CreateZip(name, differentWad)
+        });
+        await using var matching = new DownloadServer(new Dictionary<string, byte[]>
+        {
+            ["index.html"] = listing,
+            [archiveName] = CreateZip(name, expectedWad)
+        });
+
+        ServerInfo Advertises(DownloadServer source, string hash) => new()
+        {
+            IsOnline = true,
+            IsQueried = true,
+            Website = source.Page,
+            PWADs = [new PWadInfo { Name = name, Hash = hash }]
+        };
+
+        var requestingServer = Advertises(original, expectedHash);
+        using var downloader = new WadDownloader([], [
+            requestingServer, Advertises(different, differentHash),
+            Advertises(stale, expectedHash), Advertises(matching, expectedHash)
+        ]) { IdgamesEnabled = false };
+        var task = new WadDownloadTask { Wad = WadManager.Instance.GetMissingWadsForServer(requestingServer).Single() };
+        await downloader.DownloadWadsAsync([task], destination, ct);
+        ct.ThrowIfCancellationRequested();
+
+        RegressionAssert.That(original.RequestedFileNames.Count == 1
+            && different.RequestedFileNames.IsEmpty,
+            "Server fallback skips the original URL and servers advertising a different checksum");
+        RegressionAssert.That(task.Status == WadDownloadStatus.Completed
+            && stale.RequestedFileNames.Contains(archiveName)
+            && matching.RequestedFileNames.Contains(archiveName)
+            && File.ReadAllBytes(Path.Combine(destination, name)).SequenceEqual(expectedWad)
+            && Directory.EnumerateFiles(destination).Count() == 1,
+            "Server fallback rejects a stale ZIP and installs only the PK3 whose extracted bytes match the server checksum");
     }
 
     private static async Task CheckAlternateExtensionIsNotProbedAsync(
